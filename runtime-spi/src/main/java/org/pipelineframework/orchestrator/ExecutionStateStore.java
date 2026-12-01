@@ -543,6 +543,32 @@ public interface ExecutionStateStore {
     }
 
     /**
+     * Cancels a non-terminal execution if its expected version still matches.
+     *
+     * <p>Implementations must fail closed when the execution is already in a terminal business
+     * outcome ({@link ExecutionStatus#SUCCEEDED}, {@link ExecutionStatus#FAILED},
+     * {@link ExecutionStatus#DLQ}) or {@link ExecutionStatus#REMOTE_OUTCOME_UNKNOWN}, or when
+     * {@code expectedVersion} does not match the persisted version.</p>
+     *
+     * @param tenantId tenant identifier
+     * @param executionId execution identifier
+     * @param expectedVersion expected record version for optimistic concurrency
+     * @param reason normalized cancellation reason
+     * @param nowEpochMs current timestamp in epoch milliseconds
+     * @return updated cancelled execution when the transition wins optimistic concurrency, otherwise empty
+     */
+    default Uni<Optional<ExecutionRecord<Object, Object>>> cancelExecution(
+        String tenantId,
+        String executionId,
+        long expectedVersion,
+        String reason,
+        long nowEpochMs
+    ) {
+        return Uni.createFrom().failure(new UnsupportedOperationException(
+            "ExecutionStateStore provider '" + providerName() + "' does not support execution cancellation"));
+    }
+
+    /**
      * Finds executions due for dispatch.
      *
      * @param nowEpochMs current timestamp

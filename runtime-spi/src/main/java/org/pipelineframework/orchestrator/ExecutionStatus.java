@@ -22,7 +22,9 @@ public enum ExecutionStatus {
     /** Execution reached a terminal failure before dead-letter publication. */
     FAILED,
     /** Execution reached a terminal failure and was routed through the dead-letter path. */
-    DLQ;
+    DLQ,
+    /** Execution was explicitly cancelled before reaching a terminal business outcome. */
+    CANCELLED;
 
     /**
      * Whether the execution is terminal.
@@ -30,6 +32,6 @@ public enum ExecutionStatus {
      * @return true if the status is terminal
      */
     public boolean terminal() {
-        return this == SUCCEEDED || this == FAILED || this == DLQ;
+        return this == SUCCEEDED || this == FAILED || this == DLQ || this == CANCELLED;
     }
 }
