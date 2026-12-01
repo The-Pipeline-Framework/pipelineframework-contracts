@@ -55,6 +55,7 @@
                                         <exclude>org.springframework:*</exclude>
                                         <exclude>org.springframework.*:*</exclude>
                                         <exclude>com.fasterxml.jackson.*:*</exclude>
+                                        <exclude>tools.jackson.*:*</exclude>
                                         <exclude>io.smallrye.reactive:*</exclude>
                                         <exclude>org.pipelineframework:*</exclude>
                                     </excludes>

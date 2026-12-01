@@ -51,6 +51,6 @@ class PipelineJsonTest {
 
         var tree = PipelineJson.mapper().valueToTree(payload);
 
-        assertEquals("search.proto", tree.path("file").get(0).path("name").asText());
+        assertEquals("search.proto", tree.path("file").get(0).path("name").asString());
     }
 }

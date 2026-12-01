@@ -1,7 +1,8 @@
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.DatabindException;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.file.Files;
@@ -33,8 +34,9 @@ import org.pipelineframework.type.CanonicalFieldValue;
  * executable neither loads generated native artifacts nor implements a production runtime.
  */
 public final class PolyglotProbeConsumer {
-    private final ObjectMapper mapper = PipelineJson.mapper()
-        .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+    private final ObjectMapper mapper = PipelineJson.rebuild()
+        .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+        .build();
     private final JsonNode corpus;
     private int checks;
 
@@ -95,7 +97,7 @@ public final class PolyglotProbeConsumer {
     }
 
     private String text(JsonNode value, String field) {
-        return value.path(field).asText();
+        return value.path(field).asString();
     }
 
     /** Numeric configuration accepts equivalent JSON spellings, but never booleans or strings. */
@@ -150,7 +152,7 @@ public final class PolyglotProbeConsumer {
         boolean valid = tag.equals("count")
             ? integerToken(token)
                 && new BigInteger(token).abs().compareTo(BigInteger.valueOf(9007199254740991L)) <= 0
-            : mapper.readTree(token).isTextual();
+            : mapper.readTree(token).isString();
         return valid ? "OK" : "INVALID_VARIANT_VALUE";
     }
 
@@ -200,7 +202,7 @@ public final class PolyglotProbeConsumer {
             return "POLICY_CONFLICT";
         }
         for (JsonNode capability : vector.path("capabilities")) {
-            if (!capability.asText().equals("pure-unary")) {
+            if (!capability.asString().equals("pure-unary")) {
                 return "UNSUPPORTED_CAPABILITY";
             }
         }
@@ -214,9 +216,9 @@ public final class PolyglotProbeConsumer {
 
     /** Validates portable failure data before any retry flag can authorize another A attempt. */
     private String failureDiagnostic(JsonNode failure) {
-        if (!failure.isObject() || !failure.path("code").isTextual()
-            || !failure.path("message").isTextual() || !failure.path("retryable").isBoolean()
-            || !failure.path("owner").isTextual() || !text(failure, "stepId").equals("A")) {
+        if (!failure.isObject() || !failure.path("code").isString()
+            || !failure.path("message").isString() || !failure.path("retryable").isBoolean()
+            || !failure.path("owner").isString() || !text(failure, "stepId").equals("A")) {
             return "MALFORMED_FAILURE";
         }
         if (!Set.of("BUSINESS_REJECTION", "TRANSIENT").contains(text(failure, "code"))) {
@@ -355,7 +357,7 @@ public final class PolyglotProbeConsumer {
         boolean rejected = false;
         try {
             mapper.writeValueAsString(CanonicalFieldValue.absent());
-        } catch (com.fasterxml.jackson.databind.JsonMappingException exception) {
+        } catch (DatabindException exception) {
             rejected = true;
         }
         equal(rejected, true, "presence/rootAbsent");
@@ -391,7 +393,7 @@ public final class PolyglotProbeConsumer {
         equal(TransitionWorkerSignature.parseTimestamp(text(request, "timestamp")), 1789380930000L,
             "signature/timestamp");
         for (JsonNode vector : corpus.path("signaturePaths")) {
-            ObjectNode candidate = request.deepCopy();
+            ObjectNode candidate = (ObjectNode) request.deepCopy();
             candidate.set("path", vector.path("path"));
             String id = "signaturePaths/" + text(vector, "id");
             equal(signaturePreimage(candidate), text(vector, "preimage"), id + "/preimage");
@@ -402,11 +404,11 @@ public final class PolyglotProbeConsumer {
             String field = text(mutation, "field");
             String diagnostic;
             if (corpus.path("pins").has(field)) {
-                ObjectNode candidate = corpus.path("pins").deepCopy();
+                ObjectNode candidate = (ObjectNode) corpus.path("pins").deepCopy();
                 candidate.put(field, text(mutation, "value"));
                 diagnostic = candidate.equals(corpus.path("pins")) ? "OK" : "IDENTITY_MISMATCH";
             } else {
-                ObjectNode candidate = request.deepCopy();
+                ObjectNode candidate = (ObjectNode) request.deepCopy();
                 candidate.put(field, text(mutation, "value"));
                 diagnostic = TransitionWorkerSignature.matches(signature(candidate), text(request, "hmac"))
                     ? "OK" : "BAD_SIGNATURE";
@@ -434,8 +436,8 @@ public final class PolyglotProbeConsumer {
                 "failures/" + text(vector, "id"));
         }
         for (JsonNode key : corpus.path("forbiddenContextKeys")) {
-            equal(contextDiagnostic(Map.of("executionId", "x", key.asText(), "secret")),
-                "RESTRICTED_CONTEXT", "context/forbidden/" + key.asText());
+            equal(contextDiagnostic(Map.of("executionId", "x", key.asString(), "secret")),
+                "RESTRICTED_CONTEXT", "context/forbidden/" + key.asString());
         }
     }
 
@@ -462,7 +464,7 @@ public final class PolyglotProbeConsumer {
         for (JsonNode context : corpus.path("contexts")) {
             equal(contextDiagnostic(Map.of("executionId", text(context, "executionId"),
                 "traceId", text(context, "traceId"))), "OK", "context/allowed");
-            ObjectNode policy = corpus.path("executions").get(0).deepCopy();
+            ObjectNode policy = (ObjectNode) corpus.path("executions").get(0).deepCopy();
             policy.put("input", context.path("input").asLong());
             Invocation invocation = new Invocation(policy,
                 new ExecutionContext(text(context, "executionId"), text(context, "traceId")),

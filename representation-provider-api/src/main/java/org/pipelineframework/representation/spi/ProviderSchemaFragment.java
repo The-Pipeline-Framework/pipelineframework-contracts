@@ -1,10 +1,11 @@
 package org.pipelineframework.representation.spi;
 
-import java.io.IOException;
 import java.util.Optional;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonParser;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.ObjectReadContext;
+import tools.jackson.core.json.JsonFactory;
 
 /** Provider-owned schema and documentation fragments composed deterministically by the host. */
 public record ProviderSchemaFragment(String providerKey, Optional<String> globalSchemaJson,
@@ -29,7 +30,7 @@ public record ProviderSchemaFragment(String providerKey, Optional<String> global
         if (json.isEmpty()) {
             throw new IllegalArgumentException(fieldName + " must not be blank when present");
         }
-        try (JsonParser parser = JSON.createParser(json)) {
+        try (JsonParser parser = JSON.createParser(ObjectReadContext.empty(), json)) {
             if (parser.nextToken() == null) {
                 throw new IllegalArgumentException(fieldName + " must contain a JSON value");
             }
@@ -37,7 +38,7 @@ public record ProviderSchemaFragment(String providerKey, Optional<String> global
             if (parser.nextToken() != null) {
                 throw new IllegalArgumentException(fieldName + " must contain exactly one JSON value");
             }
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new IllegalArgumentException(fieldName + " must contain valid JSON", e);
         }
         return Optional.of(json);

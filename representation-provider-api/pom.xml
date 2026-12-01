@@ -12,7 +12,7 @@
     <description>Host-neutral contracts for representation providers.</description>
     <dependencies>
         <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
+            <groupId>tools.jackson.core</groupId>
             <artifactId>jackson-core</artifactId>
         </dependency>
     </dependencies>
@@ -38,9 +38,10 @@
                                         <exclude>org.springframework:*</exclude>
                                         <exclude>org.springframework.*:*</exclude>
                                         <exclude>com.fasterxml.jackson.*:*</exclude>
+                                        <exclude>tools.jackson.*:*</exclude>
                                     </excludes>
                                     <includes>
-                                        <include>com.fasterxml.jackson.core:jackson-core</include>
+                                        <include>tools.jackson.core:jackson-core</include>
                                     </includes>
                                 </bannedDependencies>
                             </rules>

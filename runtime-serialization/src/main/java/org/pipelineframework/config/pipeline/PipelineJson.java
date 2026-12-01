@@ -16,28 +16,33 @@
 
 package org.pipelineframework.config.pipeline;
 
-import java.io.IOException;
 import java.nio.file.Path;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.JsonGenerator;
-import com.fasterxml.jackson.databind.DeserializationContext;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializerProvider;
-import com.fasterxml.jackson.databind.module.SimpleModule;
-import com.fasterxml.jackson.databind.deser.std.StdDeserializer;
-import com.fasterxml.jackson.databind.ser.std.StdSerializer;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.google.protobuf.MessageOrBuilder;
 import com.google.protobuf.util.JsonFormat;
 import org.pipelineframework.connector.ConnectorProviderId;
+import tools.jackson.core.JsonGenerator;
+import tools.jackson.core.JsonParser;
+import tools.jackson.databind.DatabindException;
+import tools.jackson.databind.DeserializationContext;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.MapperFeature;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.SerializationContext;
+import tools.jackson.databind.deser.std.StdDeserializer;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.module.SimpleModule;
+import tools.jackson.databind.ser.std.StdSerializer;
 
 /**
  * Shared ObjectMapper provider for pipeline JSON operations.
  */
 public final class PipelineJson {
 
-    private static final ObjectMapper MAPPER = createMapper();
+    private static final JsonMapper RAW_JSON_MAPPER = JsonMapper.builder().build();
+    private static final JsonMapper MAPPER = createMapper();
 
     /**
      * Prevents instantiation of this utility class.
@@ -46,50 +51,65 @@ public final class PipelineJson {
     }
 
     /**
-     * Provide a copy of the configured ObjectMapper so callers cannot mutate the shared base instance.
+     * Provide the shared immutable ObjectMapper configured with TPF's canonical serialization policy.
+     * Callers needing local configuration overrides should use {@link #rebuild()}.
      *
-     * @return a new ObjectMapper copied from the class's configured shared mapper
+     * @return the canonical immutable ObjectMapper
      */
     public static ObjectMapper mapper() {
-        return MAPPER.copy();
+        return MAPPER;
     }
 
-    private static ObjectMapper createMapper() {
-        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
-        mapper.addMixIn(org.pipelineframework.orchestrator.release.PipelineReleaseDescriptor.class,
-            PipelineReleaseDescriptorMixin.class);
-        mapper.addMixIn(ConnectorProviderId.class, ConnectorProviderIdMixin.class);
-        mapper.addMixIn(org.pipelineframework.orchestrator.release.PipelineContractDescriptor.class,
-            PipelineContractDescriptorMixin.class);
+    /**
+     * Create a new {@link JsonMapper.Builder} initialized with TPF's canonical serialization policy.
+     *
+     * @return a builder copied from the canonical mapper configuration
+     */
+    public static JsonMapper.Builder rebuild() {
+        return MAPPER.rebuild();
+    }
+
+    private static JsonMapper createMapper() {
         SimpleModule protobufModule = new SimpleModule("pipeline-protobuf-json");
         protobufModule.addSerializer(MessageOrBuilder.class, new ProtobufJsonSerializer());
-        mapper.registerModule(protobufModule);
         SimpleModule pathModule = new SimpleModule("pipeline-path-json");
         pathModule.addSerializer(Path.class, new PathJsonSerializer());
         pathModule.addDeserializer(Path.class, new PathJsonDeserializer());
-        mapper.registerModule(pathModule);
-        mapper.registerModule(new CanonicalFieldJsonModule());
-        mapper.configOverride(org.pipelineframework.type.CanonicalFieldValue.class)
-            .setInclude(com.fasterxml.jackson.annotation.JsonInclude.Value.construct(
-                com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY,
-                com.fasterxml.jackson.annotation.JsonInclude.Include.ALWAYS));
-        return mapper;
+
+        return JsonMapper.builder()
+            .findAndAddModules()
+            .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .disable(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
+            .disable(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY)
+            .addMixIn(org.pipelineframework.orchestrator.release.PipelineReleaseDescriptor.class,
+                PipelineReleaseDescriptorMixin.class)
+            .addMixIn(ConnectorProviderId.class, ConnectorProviderIdMixin.class)
+            .addMixIn(org.pipelineframework.orchestrator.release.PipelineContractDescriptor.class,
+                PipelineContractDescriptorMixin.class)
+            .addModule(protobufModule)
+            .addModule(pathModule)
+            .addModule(new CanonicalFieldJsonModule())
+            .withConfigOverride(org.pipelineframework.type.CanonicalFieldValue.class,
+                override -> override.setInclude(JsonInclude.Value.construct(
+                    JsonInclude.Include.NON_EMPTY,
+                    JsonInclude.Include.ALWAYS)))
+            .build();
     }
 
     private abstract static class PipelineReleaseDescriptorMixin {
-        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        @JsonInclude(JsonInclude.Include.NON_NULL)
         abstract org.pipelineframework.orchestrator.release.PipelineReleaseDeployment deployment();
     }
 
     private abstract static class PipelineContractDescriptorMixin {
-        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
         abstract java.util.List<java.util.Map<String, Object>> httpPayloadBoundaries();
 
-        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
         abstract java.util.Map<String, Object> rootBoundary();
 
-        @com.fasterxml.jackson.annotation.JsonInclude(
-            value = com.fasterxml.jackson.annotation.JsonInclude.Include.CUSTOM,
+        @JsonInclude(
+            value = JsonInclude.Include.CUSTOM,
             valueFilter = EmptyPlacementFilter.class)
         abstract org.pipelineframework.orchestrator.release.PipelinePlacementDescriptor placement();
     }
@@ -122,17 +142,12 @@ public final class PipelineJson {
         }
 
         @Override
-        public void serialize(MessageOrBuilder value, JsonGenerator generator, SerializerProvider provider)
-            throws IOException {
+        public void serialize(MessageOrBuilder value, JsonGenerator generator, SerializationContext ctxt) {
             try {
                 String json = PRINTER.print(value);
-                if (generator.getCodec() instanceof ObjectMapper mapper) {
-                    generator.writeTree(mapper.readTree(json));
-                } else {
-                    generator.writeRawValue(json);
-                }
+                generator.writeTree(RAW_JSON_MAPPER.readTree(json));
             } catch (Exception e) {
-                throw new IOException("Failed to serialize protobuf message as JSON", e);
+                throw DatabindException.from(generator, "Failed to serialize protobuf message as JSON", e);
             }
         }
     }
@@ -144,8 +159,7 @@ public final class PipelineJson {
         }
 
         @Override
-        public void serialize(Path value, JsonGenerator generator, SerializerProvider provider)
-            throws IOException {
+        public void serialize(Path value, JsonGenerator generator, SerializationContext ctxt) {
             generator.writeString(value.toString());
         }
     }
@@ -157,7 +171,7 @@ public final class PipelineJson {
         }
 
         @Override
-        public Path deserialize(JsonParser parser, DeserializationContext context) throws IOException {
+        public Path deserialize(JsonParser parser, DeserializationContext context) {
             String value = parser.getValueAsString();
             return value == null || value.isBlank() ? null : Path.of(value);
         }

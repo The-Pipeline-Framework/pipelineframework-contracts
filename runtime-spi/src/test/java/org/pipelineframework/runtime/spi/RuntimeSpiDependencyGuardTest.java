@@ -23,6 +23,7 @@ class RuntimeSpiDependencyGuardTest {
         assertNoForbiddenDependency("jakarta.inject.");
         assertNoForbiddenDependency("org.springframework.");
         assertNoForbiddenDependency("com.fasterxml.jackson.");
+        assertNoForbiddenDependency("tools.jackson.");
         assertNoForbiddenDependency("com.google.protobuf.");
     }
 

@@ -46,6 +46,7 @@ class RuntimeCoreDependencyGuardTest {
     @Test
     void runtimeCoreHasNoSerializationImplementationDependencies() {
         assertNoForbiddenDependency("com.fasterxml.jackson.");
+        assertNoForbiddenDependency("tools.jackson.");
         assertNoForbiddenDependency("com.google.protobuf.");
     }
 

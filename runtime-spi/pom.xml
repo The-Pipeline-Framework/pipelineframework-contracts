@@ -73,6 +73,7 @@
                                         <exclude>org.springframework.*:*</exclude>
                                         <exclude>com.google.protobuf:*</exclude>
                                         <exclude>com.fasterxml.jackson.*:*</exclude>
+                                        <exclude>tools.jackson.*:*</exclude>
                                     </excludes>
                                     <includes>
                                         <include>org.pipelineframework:pipelineframework-api</include>
