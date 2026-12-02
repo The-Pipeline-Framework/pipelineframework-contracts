@@ -97,7 +97,7 @@ public final class PolyglotProbeConsumer {
     }
 
     private String text(JsonNode value, String field) {
-        return value.path(field).asString();
+        return value.path(field).asString("");
     }
 
     /** Numeric configuration accepts equivalent JSON spellings, but never booleans or strings. */
@@ -202,7 +202,7 @@ public final class PolyglotProbeConsumer {
             return "POLICY_CONFLICT";
         }
         for (JsonNode capability : vector.path("capabilities")) {
-            if (!capability.asString().equals("pure-unary")) {
+            if (!capability.asString("").equals("pure-unary")) {
                 return "UNSUPPORTED_CAPABILITY";
             }
         }

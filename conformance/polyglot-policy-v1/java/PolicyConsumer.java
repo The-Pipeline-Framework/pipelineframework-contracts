@@ -62,8 +62,8 @@ public final class PolicyConsumer {
         return (ObjectNode) value.deepCopy();
     }
     private static ObjectNode result(JsonNode value, boolean nullable) {
-        if (shape(value,"kind") && value.path("kind").asString().equals("EMPTY")) throw new Rejection("UNSUPPORTED_EMPTY");
-        if (!shape(value,"kind","value") || !value.path("kind").asString().equals("VALUE")
+        if (shape(value,"kind") && value.path("kind").asString("").equals("EMPTY")) throw new Rejection("UNSUPPORTED_EMPTY");
+        if (!shape(value,"kind","value") || !value.path("kind").asString("").equals("VALUE")
             || (value.path("value").isNull() && !nullable)) throw new Rejection("INVALID_VALUE");
         return (ObjectNode) value.deepCopy();
     }
@@ -95,15 +95,15 @@ public final class PolicyConsumer {
             try {
                 context = bindContext(row.path("context"));
                 if (List.of("nullable","legacyRetry","recovery").stream().anyMatch(k -> !row.path(k).isBoolean())) throw new Rejection("INVALID_POLICY");
-                if (!row.path("owner").asString().equals("LOCAL_SHELL") || row.path("legacyRetry").asBoolean() || row.path("recovery").asBoolean()) throw new Rejection("POLICY_OWNERSHIP_CONFLICT");
+                if (!row.path("owner").asString("").equals("LOCAL_SHELL") || row.path("legacyRetry").asBoolean() || row.path("recovery").asBoolean()) throw new Rejection("POLICY_OWNERSHIP_CONFLICT");
                 var limits = row.path("retryLimits");
                 if (!shape(limits,"A","B","C") || List.of("A","B","C").stream().anyMatch(k -> !configNumber(limits.path(k),0) && !configNumber(limits.path(k),1) && !configNumber(limits.path(k),2))) throw new Rejection("INVALID_POLICY");
             } catch (Rejection error) { reject(error); }
             for (JsonNode event : row.path("events")) {
                 if (terminal.isPresent()) continue; // ignore late data, cancellation and dispatch
-                String action = event.path("kind").asString();
+                String action = event.path("kind").asString("");
                 if (action.equals("cancel")) { finish(kind("CANCELLED")); continue; }
-                String step = event.path("step").asString();
+                String step = event.path("step").asString("");
                 if (action.equals("dispatch")) {
                     if (active.isPresent() || !next.equals(step)) throw new IllegalStateException("Invalid test dispatch");
                     active = Optional.of(step);

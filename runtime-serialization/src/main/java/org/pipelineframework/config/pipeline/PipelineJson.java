@@ -25,15 +25,21 @@ import com.google.protobuf.util.JsonFormat;
 import org.pipelineframework.connector.ConnectorProviderId;
 import tools.jackson.core.JsonGenerator;
 import tools.jackson.core.JsonParser;
+import tools.jackson.core.JsonToken;
+import tools.jackson.core.type.WritableTypeId;
 import tools.jackson.databind.DatabindException;
 import tools.jackson.databind.DeserializationContext;
 import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JavaType;
 import tools.jackson.databind.MapperFeature;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.SerializationContext;
 import tools.jackson.databind.deser.std.StdDeserializer;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.jsonFormatVisitors.JsonFormatVisitorWrapper;
+import tools.jackson.databind.jsontype.TypeSerializer;
 import tools.jackson.databind.module.SimpleModule;
+import tools.jackson.databind.node.TreeBuildingGenerator;
 import tools.jackson.databind.ser.std.StdSerializer;
 
 /**
@@ -191,12 +197,34 @@ public final class PipelineJson {
         }
 
         @Override
+        public boolean isEmpty(SerializationContext ctxt, byte[] value) {
+            return value == null || value.length == 0;
+        }
+
+        @Override
         public void serialize(byte[] value, JsonGenerator generator, SerializationContext ctxt) {
-            if (generator instanceof tools.jackson.databind.node.TreeBuildingGenerator) {
+            if (generator instanceof TreeBuildingGenerator) {
                 generator.writeTree(ctxt.getConfig().getNodeFactory().binaryNode(value));
                 return;
             }
             generator.writeBinary(ctxt.getConfig().getBase64Variant(), value, 0, value.length);
+        }
+
+        @Override
+        public void serializeWithType(
+                byte[] value,
+                JsonGenerator generator,
+                SerializationContext ctxt,
+                TypeSerializer typeSer) {
+            WritableTypeId typeIdDef = typeSer.writeTypePrefix(
+                generator, ctxt, typeSer.typeId(value, JsonToken.VALUE_EMBEDDED_OBJECT));
+            serialize(value, generator, ctxt);
+            typeSer.writeTypeSuffix(generator, ctxt, typeIdDef);
+        }
+
+        @Override
+        public void acceptJsonFormatVisitor(JsonFormatVisitorWrapper visitor, JavaType typeHint) {
+            acceptJsonFormatVisitorForBinary(visitor, typeHint);
         }
     }
 }
