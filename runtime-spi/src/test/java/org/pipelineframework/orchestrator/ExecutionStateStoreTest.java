@@ -121,6 +121,20 @@ class ExecutionStateStoreTest {
             .await().indefinitely());
     }
 
+    @Test
+    void defaultCancelExecutionFailsClosed() {
+        ExecutionStateStore store = new TestExecutionStateStore();
+
+        UnsupportedOperationException error = assertThrows(UnsupportedOperationException.class, () -> store.cancelExecution(
+                "tenant1",
+                "exec1",
+                1L,
+                "operator",
+                System.currentTimeMillis())
+            .await().indefinitely());
+        assertTrue(error.getMessage().contains("does not support execution cancellation"));
+    }
+
     private static class TestExecutionStateStore implements ExecutionStateStore {
         @Override
         public Uni<CreateExecutionResult> createOrGetExecution(ExecutionCreateCommand command) {
