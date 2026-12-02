@@ -75,6 +75,8 @@ public final class PipelineJson {
         SimpleModule pathModule = new SimpleModule("pipeline-path-json");
         pathModule.addSerializer(Path.class, new PathJsonSerializer());
         pathModule.addDeserializer(Path.class, new PathJsonDeserializer());
+        SimpleModule binaryTreeModule = new SimpleModule("pipeline-binary-tree-json");
+        binaryTreeModule.addSerializer(byte[].class, new ByteArrayTreeSafeSerializer());
 
         return JsonMapper.builder()
             .findAndAddModules()
@@ -88,6 +90,7 @@ public final class PipelineJson {
                 PipelineContractDescriptorMixin.class)
             .addModule(protobufModule)
             .addModule(pathModule)
+            .addModule(binaryTreeModule)
             .addModule(new CanonicalFieldJsonModule())
             .withConfigOverride(org.pipelineframework.type.CanonicalFieldValue.class,
                 override -> override.setInclude(JsonInclude.Value.construct(
@@ -174,6 +177,26 @@ public final class PipelineJson {
         public Path deserialize(JsonParser parser, DeserializationContext context) {
             String value = parser.getValueAsString();
             return value == null || value.isBlank() ? null : Path.of(value);
+        }
+    }
+
+    /**
+     * Emits {@code BinaryNode} instead of {@code POJONode(byte[])} when Jackson 3 builds a tree via
+     * {@code ObjectMapper.valueToTree(...)}, preserving value-based equality on binary payload fields.
+     */
+    private static final class ByteArrayTreeSafeSerializer extends StdSerializer<byte[]> {
+
+        private ByteArrayTreeSafeSerializer() {
+            super(byte[].class);
+        }
+
+        @Override
+        public void serialize(byte[] value, JsonGenerator generator, SerializationContext ctxt) {
+            if (generator instanceof tools.jackson.databind.node.TreeBuildingGenerator) {
+                generator.writeTree(ctxt.getConfig().getNodeFactory().binaryNode(value));
+                return;
+            }
+            generator.writeBinary(ctxt.getConfig().getBase64Variant(), value, 0, value.length);
         }
     }
 }

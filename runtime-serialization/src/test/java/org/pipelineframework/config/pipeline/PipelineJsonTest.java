@@ -53,4 +53,21 @@ class PipelineJsonTest {
 
         assertEquals("search.proto", tree.path("file").get(0).path("name").asString());
     }
+
+    @Test
+    void valueToTreePreservesBinaryValueEqualityForByteArrayFields() {
+        record BinaryEnvelope(String id, byte[] payload) {}
+
+        var first = new BinaryEnvelope("env-1", "retained-bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var second = new BinaryEnvelope("env-1", "retained-bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        var firstTree = PipelineJson.mapper().valueToTree(first);
+        var secondTree = PipelineJson.mapper().valueToTree(second);
+
+        assertTrue(firstTree.path("payload").isBinary());
+        assertEquals(firstTree, secondTree);
+        assertEquals(
+            PipelineJson.mapper().writeValueAsString(first),
+            PipelineJson.mapper().writeValueAsString(second));
+    }
 }
