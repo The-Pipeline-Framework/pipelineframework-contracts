@@ -204,7 +204,7 @@ public final class PipelineJson {
         @Override
         public void serialize(byte[] value, JsonGenerator generator, SerializationContext ctxt) {
             if (generator instanceof TreeBuildingGenerator) {
-                generator.writeTree(ctxt.getConfig().getNodeFactory().binaryNode(value));
+                generator.writeTree(ctxt.getConfig().getNodeFactory().binaryNode(value.clone()));
                 return;
             }
             generator.writeBinary(ctxt.getConfig().getBase64Variant(), value, 0, value.length);
