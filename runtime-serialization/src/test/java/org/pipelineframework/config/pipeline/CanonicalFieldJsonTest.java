@@ -3,9 +3,11 @@ package org.pipelineframework.config.pipeline;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.util.Objects;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.pipelineframework.type.CanonicalFieldValue;
+import tools.jackson.databind.DatabindException;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 
 class CanonicalFieldJsonTest {
     private final ObjectMapper mapper = PipelineJson.mapper();
@@ -54,7 +56,7 @@ class CanonicalFieldJsonTest {
         }
     }
     @Test void absentRootCannotSilentlyBecomeExplicitNull() {
-        assertThrows(com.fasterxml.jackson.databind.JsonMappingException.class,
+        assertThrows(DatabindException.class,
             () -> mapper.writeValueAsString(CanonicalFieldValue.absent()));
     }
     @com.fasterxml.jackson.annotation.JsonTypeInfo(use = com.fasterxml.jackson.annotation.JsonTypeInfo.Id.NAME,
@@ -68,12 +70,12 @@ class CanonicalFieldJsonTest {
     @Test void polymorphicCollectionKeepsElementTypeIdentifiers() throws Exception {
         Choices input = new Choices(CanonicalFieldValue.of(java.util.List.of(new Choice("x"))));
         String json = mapper.writeValueAsString(input);
-        assertEquals("choice", mapper.readTree(json).get("choices").get(0).get("kind").asText());
+        assertEquals("choice", mapper.readTree(json).get("choices").get(0).get("kind").asString());
         assertEquals(input, mapper.readValue(json, Choices.class));
     }
 
     @Test void schemaStillRejectsExplicitNullForNonNullableField() {
-        assertThrows(com.fasterxml.jackson.databind.JsonMappingException.class,
+        assertThrows(DatabindException.class,
             () -> mapper.readValue("{\"value\":null}", NonNullInput.class));
     }
 
@@ -104,13 +106,13 @@ class CanonicalFieldJsonTest {
             assertEquals(0, mapper.readTree(encoded).get("value").intValue());
             assertEquals(presentZero, mapper.readValue(encoded, type));
         }
-        assertThrows(com.fasterxml.jackson.databind.JsonMappingException.class,
+        assertThrows(DatabindException.class,
             () -> mapper.readValue("{}", RequiredNonNull.class));
-        assertThrows(com.fasterxml.jackson.databind.JsonMappingException.class,
+        assertThrows(DatabindException.class,
             () -> mapper.readValue("{}", RequiredNullable.class));
-        assertThrows(com.fasterxml.jackson.databind.JsonMappingException.class,
+        assertThrows(DatabindException.class,
             () -> mapper.readValue("{\"value\":null}", RequiredNonNull.class));
-        assertThrows(com.fasterxml.jackson.databind.JsonMappingException.class,
+        assertThrows(DatabindException.class,
             () -> mapper.readValue("{\"value\":null}", OptionalNonNull.class));
         assertTrue(mapper.readValue("{}", OptionalNonNull.class).value().isAbsent());
         assertTrue(mapper.readValue("{}", OptionalNullable.class).value().isAbsent());
@@ -118,15 +120,15 @@ class CanonicalFieldJsonTest {
         assertTrue(mapper.readValue("{\"value\":null}", OptionalNullable.class).value().isNull());
     }
 
-    record RestOptional(@com.fasterxml.jackson.databind.annotation.JsonDeserialize(
+    record RestOptional(@tools.jackson.databind.annotation.JsonDeserialize(
         using = CanonicalFieldJsonModule.NonNullOptionalDeserializer.class)
         java.util.Optional<Integer> value) { }
 
     @Test void annotatedRestOptionalRejectsNullButAcceptsOmissionAndZero() throws Exception {
-        ObjectMapper rest = new ObjectMapper();
+        ObjectMapper rest = JsonMapper.builder().build();
         assertEquals(java.util.Optional.empty(), rest.readValue("{}", RestOptional.class).value());
         assertEquals(java.util.Optional.of(0), rest.readValue("{\"value\":0}", RestOptional.class).value());
-        assertThrows(com.fasterxml.jackson.databind.JsonMappingException.class,
+        assertThrows(DatabindException.class,
             () -> rest.readValue("{\"value\":null}", RestOptional.class));
     }
 }

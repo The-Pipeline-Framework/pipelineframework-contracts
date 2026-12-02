@@ -21,13 +21,13 @@ class PayloadBoundaryContractJsonTest {
         var descriptor=PipelineJson.mapper().readValue(bytes,PipelineContractDescriptor.class);
         var restored=PipelineJson.mapper().valueToTree(descriptor);
         assertEquals(original.get("httpPayloadBoundaries"),restored.get("httpPayloadBoundaries"));
-        assertEquals(original.get("contractHash").asText(),descriptor.contractHash());
-        assertEquals(original.get("contractVersion").asText(),descriptor.contractVersion());
+        assertEquals(original.get("contractHash").asString(),descriptor.contractHash());
+        assertEquals(original.get("contractVersion").asString(),descriptor.contractVersion());
         assertEquals(1,restored.get("httpPayloadBoundaries").size());
-        assertEquals("DELEGATED_S3",restored.at("/httpPayloadBoundaries/0/transfer").asText());
+        assertEquals("DELEGATED_S3",restored.at("/httpPayloadBoundaries/0/transfer").asString());
     }
     @Test void retainsExplicitRootBoundaryWithoutChangingLegacyWireShape() throws Exception {
-        var original = (com.fasterxml.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(fixture());
+        var original = (tools.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(fixture());
         original.put("schemaVersion", 3);
         var boundary = original.putObject("rootBoundary");
         boundary.put("schemaVersion", 1);
@@ -37,17 +37,17 @@ class PayloadBoundaryContractJsonTest {
         assertEquals(boundary, PipelineJson.mapper().valueToTree(descriptor).get("rootBoundary"));
     }
     @Test void stillRejectsUnknownContractFields() throws Exception {
-        var original=(com.fasterxml.jackson.databind.node.ObjectNode)PipelineJson.mapper().readTree(fixture());
+        var original=(tools.jackson.databind.node.ObjectNode)PipelineJson.mapper().readTree(fixture());
         // This keeps the negative independent of the missing known-boundary field.
         original.remove("httpPayloadBoundaries");original.put("inventedContractAuthority",true);
-        assertThrows(com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException.class,()->PipelineJson.mapper().treeToValue(original,PipelineContractDescriptor.class));
+        assertThrows(tools.jackson.databind.exc.UnrecognizedPropertyException.class,()->PipelineJson.mapper().treeToValue(original,PipelineContractDescriptor.class));
     }
     @Test void existingContractsWithoutBoundariesStillLoad() throws Exception {
-        var legacy=(com.fasterxml.jackson.databind.node.ObjectNode)PipelineJson.mapper().readTree(fixture());
+        var legacy=(tools.jackson.databind.node.ObjectNode)PipelineJson.mapper().readTree(fixture());
         legacy.remove("httpPayloadBoundaries");
         var descriptor=PipelineJson.mapper().treeToValue(legacy,PipelineContractDescriptor.class);
-        assertEquals(legacy.get("contractHash").asText(),descriptor.contractHash());
-        assertEquals(legacy.get("contractVersion").asText(),descriptor.contractVersion());
+        assertEquals(legacy.get("contractHash").asString(),descriptor.contractHash());
+        assertEquals(legacy.get("contractVersion").asString(),descriptor.contractVersion());
         assertTrue(descriptor.httpPayloadBoundaries().isEmpty());
         assertTrue(descriptor.rootBoundary().isEmpty());
         assertFalse(PipelineJson.mapper().valueToTree(descriptor).has("rootBoundary"),
@@ -59,7 +59,7 @@ class PayloadBoundaryContractJsonTest {
     }
 
     @Test void retainsExplicitPlacementWithoutChangingLegacyWireShape() throws Exception {
-        var original = (com.fasterxml.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(fixture());
+        var original = (tools.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(fixture());
         original.put("schemaVersion", 3);
         var placement = original.putObject("placement");
         placement.put("schemaVersion", 1);

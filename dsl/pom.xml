@@ -55,14 +55,8 @@
             <artifactId>jackson-annotations</artifactId>
         </dependency>
         <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
+            <groupId>tools.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>com.fasterxml.jackson.datatype</groupId>
-            <artifactId>jackson-datatype-jdk8</artifactId>
-            <version>2.22.2</version>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -99,6 +93,7 @@
                                         <exclude>org.springframework:*</exclude>
                                         <exclude>org.springframework.*:*</exclude>
                                         <exclude>com.fasterxml.jackson.*:*</exclude>
+                                        <exclude>tools.jackson.*:*</exclude>
                                         <exclude>com.google.protobuf:*</exclude>
                                         <exclude>io.smallrye.reactive:*</exclude>
                                     </excludes>
@@ -106,9 +101,8 @@
                                         <include>org.pipelineframework:pipelineframework-semantic-model</include>
                                         <include>org.pipelineframework:pipelineframework-runtime-core</include>
                                         <include>com.fasterxml.jackson.core:jackson-annotations</include>
-                                        <include>com.fasterxml.jackson.core:jackson-databind:*:*:test</include>
-                                        <include>com.fasterxml.jackson.core:jackson-core:*:*:test</include>
-                                        <include>com.fasterxml.jackson.datatype:jackson-datatype-jdk8:*:*:test</include>
+                                        <include>tools.jackson.core:jackson-databind:*:*:test</include>
+                                        <include>tools.jackson.core:jackson-core:*:*:test</include>
                                     </includes>
                                 </bannedDependencies>
                             </rules>

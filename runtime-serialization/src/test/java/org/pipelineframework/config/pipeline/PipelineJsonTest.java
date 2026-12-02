@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.google.protobuf.DescriptorProtos;
 import org.junit.jupiter.api.Test;
 
@@ -51,6 +53,49 @@ class PipelineJsonTest {
 
         var tree = PipelineJson.mapper().valueToTree(payload);
 
-        assertEquals("search.proto", tree.path("file").get(0).path("name").asText());
+        assertEquals("search.proto", tree.path("file").get(0).path("name").asString());
+    }
+
+    @Test
+    void valueToTreePreservesBinaryValueEqualityForByteArrayFields() {
+        record BinaryEnvelope(String id, byte[] payload) {}
+
+        byte[] mutableBytes = "retained-bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var first = new BinaryEnvelope("env-1", mutableBytes);
+        var second = new BinaryEnvelope("env-1", "retained-bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        var firstTree = PipelineJson.mapper().valueToTree(first);
+        var secondTree = PipelineJson.mapper().valueToTree(second);
+        mutableBytes[0] = 'X';
+
+        assertTrue(firstTree.path("payload").isBinary());
+        assertEquals(firstTree, secondTree);
+        assertEquals(
+            PipelineJson.mapper().writeValueAsString(second),
+            PipelineJson.mapper().writeValueAsString(firstTree));
+    }
+
+    @Test
+    void byteArraySerializerHonorsNonEmptyInclusionAndPolymorphicTypeInfo() {
+        record OptionalBinary(@JsonInclude(JsonInclude.Include.NON_EMPTY) byte[] payload) {}
+        record PolymorphicBinary(
+            @JsonTypeInfo(use = JsonTypeInfo.Id.CLASS, include = JsonTypeInfo.As.WRAPPER_ARRAY)
+            Object payload) {}
+
+        var emptyJson = PipelineJson.mapper().writeValueAsString(new OptionalBinary(new byte[0]));
+        assertEquals("{}", emptyJson);
+
+        var nonEmptyJson = PipelineJson.mapper().writeValueAsString(
+            new OptionalBinary("ok".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertTrue(nonEmptyJson.contains("\"payload\""));
+
+        byte[] raw = "typed-bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var polymorphic = new PolymorphicBinary(raw);
+        String typedJson = PipelineJson.mapper().writeValueAsString(polymorphic);
+        assertTrue(typedJson.contains("[B"));
+        var typedTree = PipelineJson.mapper().valueToTree(polymorphic);
+        assertTrue(typedTree.path("payload").isArray());
+        assertEquals("[B", typedTree.path("payload").get(0).asString(""));
+        assertTrue(typedTree.path("payload").get(1).isBinary());
     }
 }
