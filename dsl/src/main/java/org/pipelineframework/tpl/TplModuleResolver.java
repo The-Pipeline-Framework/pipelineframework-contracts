@@ -1,0 +1,482 @@
+/*
+ * Copyright (c) 2026 Mariano Barcia
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.pipelineframework.tpl;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+
+import org.pipelineframework.config.source.SourceManifest;
+import org.pipelineframework.config.source.SourceSpan;
+import org.pipelineframework.tpl.TplAst.*;
+
+/**
+ * Resolves transitive {@code import ./file.tpl} modules and {@code include("./asset")} UTF-8 text
+ * assets while enforcing root-directory containment, rejecting import cycles, and recording a
+ * deterministic {@link SourceManifest}.
+ */
+public final class TplModuleResolver {
+
+    /**
+     * Merged AST declarations across a root {@code .tpl} file and all transitive imports, with all
+     * {@code include(...)} references resolved to UTF-8 {@link StringVal} nodes.
+     */
+    public record ResolvedProgram(
+        TplFile rootFile,
+        Optional<String> modulePackage,
+        Optional<AppDecl> app,
+        List<JavaImportDecl> javaImports,
+        List<ConnectorDecl> connectors,
+        List<BoundaryDecl> sources,
+        List<BoundaryDecl> publishes,
+        List<AspectDecl> aspects,
+        List<BlockUseDecl> blockUses,
+        List<TypeDecl> types,
+        List<PipelineDecl> pipelines,
+        SourceManifest sourceManifest
+    ) {
+    }
+
+    private final Path containmentRoot;
+    private final Set<Path> visited = new LinkedHashSet<>();
+    private final Deque<Path> stack = new ArrayDeque<>();
+    private final List<SourceManifest.Entry> manifestEntries = new ArrayList<>();
+    private final Set<String> recordedManifestKeys = new LinkedHashSet<>();
+
+    private final List<JavaImportDecl> javaImports = new ArrayList<>();
+    private final List<ConnectorDecl> connectors = new ArrayList<>();
+    private final List<BoundaryDecl> sources = new ArrayList<>();
+    private final List<BoundaryDecl> publishes = new ArrayList<>();
+    private final List<AspectDecl> aspects = new ArrayList<>();
+    private final List<BlockUseDecl> blockUses = new ArrayList<>();
+    private final List<TypeDecl> types = new ArrayList<>();
+    private final List<PipelineDecl> pipelines = new ArrayList<>();
+
+    private TplModuleResolver(Path containmentRoot) {
+        Path abs = Objects.requireNonNull(containmentRoot, "containmentRoot must not be null")
+            .toAbsolutePath()
+            .normalize();
+        try {
+            this.containmentRoot = Files.exists(abs) ? abs.toRealPath() : abs;
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to canonicalise containment root: " + abs, e);
+        }
+    }
+
+    /**
+     * Resolves a root {@code .tpl} file and all of its transitive imports and includes within
+     * {@code containmentRoot}.
+     *
+     * @param rootFile path to the root {@code .tpl} file
+     * @param containmentRoot directory root that imports and includes may not escape
+     * @return resolved program and deterministic source manifest
+     */
+    public static ResolvedProgram resolveFile(Path rootFile, Path containmentRoot) {
+        Objects.requireNonNull(rootFile, "rootFile must not be null");
+        Objects.requireNonNull(containmentRoot, "containmentRoot must not be null");
+        return new TplModuleResolver(containmentRoot).resolveRoot(rootFile.toAbsolutePath().normalize());
+    }
+
+    /**
+     * Resolves an in-memory {@code .tpl} string (disallowing filesystem imports/includes).
+     *
+     * @param resource logical resource name
+     * @param source UTF-8 TPL source
+     * @return resolved program and source manifest
+     */
+    public static ResolvedProgram resolveInMemory(String resource, String source) {
+        Objects.requireNonNull(resource, "resource must not be null");
+        Objects.requireNonNull(source, "source must not be null");
+        TplFile parsed = TplParser.parse(resource, source);
+        if (!parsed.imports().isEmpty()) {
+            ImportDecl first = parsed.imports().get(0);
+            throw new TplDiagnosticException(first.span(),
+                "Relative import '" + first.relativePath() + "' is not supported when loading TPL from a stream without a base directory");
+        }
+        TplFile checked = rejectIncludes(parsed);
+        SourceManifest manifest = SourceManifest.of(
+            resource,
+            List.of(new SourceManifest.Entry(resource, SourceManifest.EntryKind.ROOT, SourceManifest.sha256Hex(source))));
+        return new ResolvedProgram(
+            checked,
+            checked.modulePackage(),
+            checked.app(),
+            checked.javaImports(),
+            checked.connectors(),
+            checked.sources(),
+            checked.publishes(),
+            checked.aspects(),
+            checked.blockUses(),
+            checked.types(),
+            checked.pipelines(),
+            manifest);
+    }
+
+    private ResolvedProgram resolveRoot(Path rootPath) {
+        String rootRel = relativize(rootPath);
+        TplFile rootAst = loadFile(rootPath, SourceManifest.EntryKind.ROOT, SourceSpan.point(rootRel, 1, 1))
+            .orElseThrow(() -> new IllegalStateException("Root TPL file was unexpectedly skipped: " + rootPath));
+        SourceManifest manifest = SourceManifest.of(rootRel, manifestEntries);
+        return new ResolvedProgram(
+            rootAst,
+            rootAst.modulePackage(),
+            rootAst.app(),
+            List.copyOf(javaImports),
+            List.copyOf(connectors),
+            List.copyOf(sources),
+            List.copyOf(publishes),
+            List.copyOf(aspects),
+            List.copyOf(blockUses),
+            List.copyOf(types),
+            List.copyOf(pipelines),
+            manifest);
+    }
+
+    private Optional<TplFile> loadFile(Path path, SourceManifest.EntryKind kind, SourceSpan originSpan) {
+        Path normalized = canonicalizePath(path, originSpan);
+        if (!normalized.startsWith(containmentRoot)) {
+            throw new TplDiagnosticException(
+                originSpan,
+                "Path '" + path + "' escapes containment root '" + containmentRoot + "'");
+        }
+        if (stack.contains(normalized)) {
+            List<String> cycle = new ArrayList<>();
+            for (Path p : stack) {
+                cycle.add(relativize(p));
+            }
+            cycle.add(relativize(normalized));
+            throw new TplDiagnosticException(
+                originSpan,
+                "Cyclic TPL import detected: " + String.join(" -> ", cycle));
+        }
+        if (visited.contains(normalized)) {
+            return Optional.empty();
+        }
+        if (!Files.isRegularFile(normalized)) {
+            throw new TplDiagnosticException(originSpan, "Imported TPL file not found: " + normalized);
+        }
+
+        String content;
+        try {
+            content = Files.readString(normalized, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new TplDiagnosticException(originSpan, "Failed to read TPL file '" + normalized + "': " + e.getMessage(), e);
+        }
+
+        String relative = relativize(normalized);
+        recordManifestEntry(relative, kind, SourceManifest.sha256Hex(content));
+        stack.addLast(normalized);
+        try {
+            TplFile parsed = TplParser.parse(relative, content);
+            Path baseDir = normalized.getParent();
+            TplFile resolved = resolveIncludesInFile(parsed, baseDir);
+
+            // Depth-first import loading before adding this file's declarations
+            for (ImportDecl imp : resolved.imports()) {
+                Path target = resolveSafeRelativePath(baseDir, imp.relativePath(), imp.span(), "import");
+                loadFile(target, SourceManifest.EntryKind.IMPORT, imp.span());
+            }
+
+            if (kind == SourceManifest.EntryKind.IMPORT) {
+                if (resolved.app().isPresent()) {
+                    throw new TplDiagnosticException(resolved.app().orElseThrow().span(),
+                        "Imported TPL module '" + relative + "' must not declare 'app'");
+                }
+                if (resolved.modulePackage().isPresent()) {
+                    throw new TplDiagnosticException(resolved.span(),
+                        "Imported TPL module '" + relative + "' must not redeclare 'module'");
+                }
+            }
+
+            javaImports.addAll(resolved.javaImports());
+            connectors.addAll(resolved.connectors());
+            sources.addAll(resolved.sources());
+            publishes.addAll(resolved.publishes());
+            aspects.addAll(resolved.aspects());
+            blockUses.addAll(resolved.blockUses());
+            types.addAll(resolved.types());
+            pipelines.addAll(resolved.pipelines());
+            visited.add(normalized);
+            return Optional.of(resolved);
+        } finally {
+            stack.removeLast();
+        }
+    }
+
+    private Path canonicalizePath(Path path, SourceSpan span) {
+        Path normalized = path.toAbsolutePath().normalize();
+        if (!Files.exists(normalized)) {
+            return normalized;
+        }
+        try {
+            return normalized.toRealPath();
+        } catch (IOException e) {
+            throw new TplDiagnosticException(span, "Failed to resolve canonical path '" + path + "': " + e.getMessage(), e);
+        }
+    }
+
+    private Path resolveSafeRelativePath(Path baseDir, String rawRelative, SourceSpan span, String kind) {
+        if (rawRelative == null || rawRelative.isBlank()) {
+            throw new TplDiagnosticException(span, kind + " path must not be blank");
+        }
+        Path candidate = Path.of(rawRelative);
+        if (candidate.isAbsolute()) {
+            throw new TplDiagnosticException(span,
+                "Absolute path '" + rawRelative + "' is not allowed in " + kind + "(...)");
+        }
+        Path resolved = canonicalizePath(baseDir.resolve(candidate), span);
+        if (!resolved.startsWith(containmentRoot)) {
+            throw new TplDiagnosticException(span,
+                "Relative " + kind + " path '" + rawRelative + "' escapes containment root '" + containmentRoot + "'");
+        }
+        return resolved;
+    }
+
+    private TplFile resolveIncludesInFile(TplFile file, Path baseDir) {
+        List<ConnectorDecl> resolvedConnectors = file.connectors().stream()
+            .map(c -> new ConnectorDecl(c.name(), c.provider(), c.version(), resolveMap(c.config(), baseDir), c.span()))
+            .toList();
+        List<BoundaryDecl> resolvedSources = file.sources().stream()
+            .map(s -> new BoundaryDecl(s.name(), s.kind(), s.provider(), resolveMap(s.config(), baseDir), s.span()))
+            .toList();
+        List<BoundaryDecl> resolvedPublishes = file.publishes().stream()
+            .map(p -> new BoundaryDecl(p.name(), p.kind(), p.provider(), resolveMap(p.config(), baseDir), p.span()))
+            .toList();
+        List<AspectDecl> resolvedAspects = file.aspects().stream()
+            .map(a -> new AspectDecl(a.name(), a.implementationClass(), resolveMap(a.config(), baseDir), a.span()))
+            .toList();
+        List<BlockUseDecl> resolvedBlocks = file.blockUses().stream()
+            .map(b -> new BlockUseDecl(b.qualifiedId(), b.alias(), resolveMap(b.bindings(), baseDir), b.span()))
+            .toList();
+        List<TypeDecl> resolvedTypes = file.types().stream()
+            .map(t -> resolveType(t, baseDir))
+            .toList();
+        List<PipelineDecl> resolvedPipelines = file.pipelines().stream()
+            .map(p -> resolvePipeline(p, baseDir))
+            .toList();
+        return new TplFile(
+            file.resource(), file.span(), file.modulePackage(), file.app(), file.imports(), file.javaImports(),
+            resolvedConnectors, resolvedSources, resolvedPublishes, resolvedAspects, resolvedBlocks,
+            resolvedTypes, resolvedPipelines);
+    }
+
+    private TypeDecl resolveType(TypeDecl type, Path baseDir) {
+        return switch (type) {
+            case RecordDecl r -> new RecordDecl(
+                r.name(),
+                r.fields().stream()
+                    .map(f -> new FieldDecl(f.name(), f.optionalPresence(), f.type(), resolveMap(f.constraints(), baseDir), f.span()))
+                    .toList(),
+                r.javaClass(),
+                r.mappings(),
+                r.span());
+            case WrapDecl w -> new WrapDecl(
+                w.name(), w.wrappedType(), resolveMap(w.constraints(), baseDir), w.javaClass(), w.mappings(), w.span());
+            case AliasDecl a -> a;
+            case UnionDecl u -> u;
+        };
+    }
+
+    private PipelineDecl resolvePipeline(PipelineDecl p, Path baseDir) {
+        Optional<PipelineBoundary> inB = p.inputBoundary().map(b ->
+            new PipelineBoundary(b.kind(), b.target(), b.mapper(), b.javaType(), resolveMap(b.options(), baseDir), b.span()));
+        Optional<PipelineBoundary> outB = p.outputBoundary().map(b ->
+            new PipelineBoundary(b.kind(), b.target(), b.mapper(), b.javaType(), resolveMap(b.options(), baseDir), b.span()));
+        return new PipelineDecl(p.name(), p.inputType(), p.outputType(), inB, outB, resolveFlow(p.flow(), baseDir), p.span());
+    }
+
+    private FlowChain resolveFlow(FlowChain flow, Path baseDir) {
+        List<Stage> stages = flow.stages().stream()
+            .map(s -> resolveStage(s, baseDir))
+            .toList();
+        return new FlowChain(stages, flow.span());
+    }
+
+    private Stage resolveStage(Stage stage, Path baseDir) {
+        return switch (stage) {
+            case StepStage s -> new StepStage(
+                s.verb(),
+                s.target(),
+                s.connectorName(),
+                s.operationName(),
+                s.operationVersion(),
+                resolveMap(s.namedArgs(), baseDir),
+                s.explicitOutputType(),
+                s.modifiers().stream().map(m -> resolveModifier(m, baseDir)).toList(),
+                s.explicitName(),
+                s.span());
+            case MatchStage m -> new MatchStage(
+                m.explicitTargetUnion(),
+                m.arms().stream().map(a -> resolveArm(a, baseDir)).toList(),
+                m.span());
+        };
+    }
+
+    private MatchArm resolveArm(MatchArm arm, Path baseDir) {
+        ArmBody body = switch (arm.body()) {
+            case BypassArm b -> b;
+            case FlowArm f -> new FlowArm(resolveFlow(f.flow(), baseDir), f.span());
+            case TerminalArm t -> new TerminalArm(t.flow().map(f -> resolveFlow(f, baseDir)), t.span());
+        };
+        return new MatchArm(arm.variantName(), arm.bindingName(), body, arm.span());
+    }
+
+    private StepModifier resolveModifier(StepModifier mod, Path baseDir) {
+        if (mod instanceof AwaitModifier aw) {
+            return new AwaitModifier(resolveMap(aw.args(), baseDir), aw.span());
+        }
+        return mod;
+    }
+
+    private Map<String, ValueExpr> resolveMap(Map<String, ValueExpr> input, Path baseDir) {
+        if (input.isEmpty()) {
+            return input;
+        }
+        Map<String, ValueExpr> out = new LinkedHashMap<>();
+        for (var entry : input.entrySet()) {
+            out.put(entry.getKey(), resolveValue(entry.getValue(), baseDir));
+        }
+        return out;
+    }
+
+    private ValueExpr resolveValue(ValueExpr expr, Path baseDir) {
+        return switch (expr) {
+            case IncludeVal inc -> {
+                Path target = resolveSafeRelativePath(baseDir, inc.relativePath(), inc.span(), "include");
+                if (!Files.isRegularFile(target)) {
+                    throw new TplDiagnosticException(inc.span(), "Included asset not found: " + target);
+                }
+                String content;
+                try {
+                    content = Files.readString(target, StandardCharsets.UTF_8);
+                } catch (IOException e) {
+                    throw new TplDiagnosticException(inc.span(),
+                        "Failed to read included asset '" + target + "': " + e.getMessage(), e);
+                }
+                recordManifestEntry(relativize(target), SourceManifest.EntryKind.INCLUDE, SourceManifest.sha256Hex(content));
+                yield new StringVal(content, inc.span());
+            }
+            case ListVal list -> new ListVal(
+                list.items().stream().map(v -> resolveValue(v, baseDir)).toList(), list.span());
+            case MapVal map -> new MapVal(resolveMap(map.entries(), baseDir), map.span());
+            case CallVal call -> new CallVal(
+                call.callee(),
+                call.positionalArgs().stream().map(v -> resolveValue(v, baseDir)).toList(),
+                resolveMap(call.namedArgs(), baseDir),
+                call.span());
+            case PipeVal pipe -> new PipeVal(
+                resolveValue(pipe.left(), baseDir),
+                resolveValue(pipe.right(), baseDir),
+                pipe.span());
+            case StringVal s -> s;
+            case BoolVal b -> b;
+            case IntVal i -> i;
+            case DecimalVal d -> d;
+            case DurationVal dur -> dur;
+            case IdentVal id -> id;
+        };
+    }
+
+    private static TplFile rejectIncludes(TplFile file) {
+        // Walk values to catch any IncludeVal in stream-only mode
+        file.connectors().forEach(c -> rejectIncludesInMap(c.config()));
+        file.sources().forEach(s -> rejectIncludesInMap(s.config()));
+        file.publishes().forEach(p -> rejectIncludesInMap(p.config()));
+        file.aspects().forEach(a -> rejectIncludesInMap(a.config()));
+        file.blockUses().forEach(b -> rejectIncludesInMap(b.bindings()));
+        file.pipelines().forEach(p -> rejectIncludesInFlow(p.flow()));
+        return file;
+    }
+
+    private static void rejectIncludesInFlow(FlowChain flow) {
+        for (Stage stage : flow.stages()) {
+            if (stage instanceof StepStage s) {
+                rejectIncludesInMap(s.namedArgs());
+                for (StepModifier mod : s.modifiers()) {
+                    if (mod instanceof AwaitModifier aw) {
+                        rejectIncludesInMap(aw.args());
+                    }
+                }
+            } else if (stage instanceof MatchStage m) {
+                for (MatchArm arm : m.arms()) {
+                    if (arm.body() instanceof FlowArm f) {
+                        rejectIncludesInFlow(f.flow());
+                    } else if (arm.body() instanceof TerminalArm t) {
+                        t.flow().ifPresent(TplModuleResolver::rejectIncludesInFlow);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void rejectIncludesInMap(Map<String, ValueExpr> map) {
+        map.values().forEach(TplModuleResolver::rejectIncludesInValue);
+    }
+
+    private static void rejectIncludesInValue(ValueExpr expr) {
+        switch (expr) {
+            case IncludeVal inc -> throw new TplDiagnosticException(inc.span(),
+                "include(\"" + inc.relativePath() + "\") is not supported when loading TPL from a stream without a base directory");
+            case ListVal l -> l.items().forEach(TplModuleResolver::rejectIncludesInValue);
+            case MapVal m -> rejectIncludesInMap(m.entries());
+            case CallVal c -> {
+                c.positionalArgs().forEach(TplModuleResolver::rejectIncludesInValue);
+                rejectIncludesInMap(c.namedArgs());
+            }
+            case PipeVal p -> {
+                rejectIncludesInValue(p.left());
+                rejectIncludesInValue(p.right());
+            }
+            default -> {
+            }
+        }
+    }
+
+    private void recordManifestEntry(String relativePath, SourceManifest.EntryKind kind, String sha256) {
+        String key = kind.name() + ":" + relativePath;
+        if (recordedManifestKeys.add(key)) {
+            manifestEntries.add(new SourceManifest.Entry(relativePath, kind, sha256));
+        }
+    }
+
+    private String relativize(Path path) {
+        Path normalized = path.toAbsolutePath().normalize();
+        if (Files.exists(normalized)) {
+            try {
+                normalized = normalized.toRealPath();
+            } catch (IOException ignored) {
+                // Fall back to lexical normalized path
+            }
+        }
+        if (normalized.startsWith(containmentRoot)) {
+            String rel = containmentRoot.relativize(normalized).toString().replace('\\', '/');
+            return rel.isEmpty() ? normalized.getFileName().toString() : rel;
+        }
+        return normalized.toString().replace('\\', '/');
+    }
+}

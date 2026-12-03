@@ -25,6 +25,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.regex.Pattern;
 
+import org.pipelineframework.tpl.TplCompilerFrontend;
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.constructor.SafeConstructor;
@@ -45,8 +46,11 @@ public final class PipelineYamlDocumentLoader {
     private static final Pattern YAML_FIELDS_BLOCK = Pattern.compile("^fields\\s*:(.*)$");
     private static final Pattern YAML_COMPACT_FIELD_ITEM = Pattern.compile("^-\\s*\\[");
 
-    /** Load a pipeline YAML document from a UTF-8 file. */
+    /** Load a pipeline configuration document ({@code .yaml}, {@code .yml}, or {@code .tpl}) from a UTF-8 file. */
     public Object load(Path configPath) {
+        if (TplCompilerFrontend.isTplPath(configPath)) {
+            return TplCompilerFrontend.compile(configPath).document();
+        }
         try (Reader reader = Files.newBufferedReader(configPath, StandardCharsets.UTF_8)) {
             return parse(readSource(reader));
         } catch (IOException e) {
@@ -54,22 +58,88 @@ public final class PipelineYamlDocumentLoader {
         }
     }
 
-    /** Load a pipeline YAML document from a UTF-8 input stream, closing the stream after reading. */
+    private static final Pattern TPL_HEADER = Pattern.compile(
+        "^(?:module|app|import|connector|source|publish|aspect|use|java|record|wrap|alias|union|pipeline)\\s+[^:]");
+
+    /** Load a pipeline YAML or TPL document from a UTF-8 input stream, closing the stream after reading. */
     public Object load(InputStream inputStream) {
         try (Reader reader = new InputStreamReader(inputStream, StandardCharsets.UTF_8)) {
-            return parse(readSource(reader));
+            String source = readSource(reader);
+            if (looksLikeTpl(source)) {
+                return TplCompilerFrontend.compileString("<stream>.tpl", source).document();
+            }
+            return parse(source);
         } catch (IOException e) {
             throw new IllegalStateException("Failed to read pipeline config from input stream", e);
         }
     }
 
-    /** Load a pipeline YAML document from a reader without closing the caller-owned reader. */
+    /**
+     * Load a pipeline configuration document from a UTF-8 input stream, dispatching {@code .tpl}
+     * resources through {@link TplCompilerFrontend} and YAML resources through SnakeYAML.
+     *
+     * @param inputStream UTF-8 input stream (closed after reading)
+     * @param resourceName logical resource path or filename used to detect {@code .tpl}
+     * @return normalised document object
+     */
+    public Object load(InputStream inputStream, String resourceName) {
+        try (Reader reader = new InputStreamReader(inputStream, StandardCharsets.UTF_8)) {
+            String source = readSource(reader);
+            if (TplCompilerFrontend.isTplResourceName(resourceName) || looksLikeTpl(source)) {
+                return TplCompilerFrontend.compileString(resourceName, source).document();
+            }
+            return parse(source);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to read pipeline config from resource: " + resourceName, e);
+        }
+    }
+
+    /** Load a pipeline YAML or TPL document from a reader without closing the caller-owned reader. */
     public Object load(Reader reader) {
         try {
-            return parse(readSource(reader));
+            String source = readSource(reader);
+            if (looksLikeTpl(source)) {
+                return TplCompilerFrontend.compileString("<reader>.tpl", source).document();
+            }
+            return parse(source);
         } catch (IOException e) {
             throw new IllegalStateException("Failed to read pipeline config from reader", e);
         }
+    }
+
+    private static boolean looksLikeTpl(String source) {
+        int i = 0;
+        int n = source.length();
+        while (i < n) {
+            char c = source.charAt(i);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                i++;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && source.charAt(i + 1) == '/') {
+                int nl = source.indexOf('\n', i + 2);
+                if (nl < 0) {
+                    return false;
+                }
+                i = nl + 1;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && source.charAt(i + 1) == '*') {
+                int end = source.indexOf("*/", i + 2);
+                if (end < 0) {
+                    return false;
+                }
+                i = end + 2;
+                continue;
+            }
+            break;
+        }
+        if (i >= n) {
+            return false;
+        }
+        int lineEnd = source.indexOf('\n', i);
+        String firstLine = (lineEnd < 0 ? source.substring(i) : source.substring(i, lineEnd)).trim();
+        return TPL_HEADER.matcher(firstLine).find();
     }
 
     private Object parse(String source) {

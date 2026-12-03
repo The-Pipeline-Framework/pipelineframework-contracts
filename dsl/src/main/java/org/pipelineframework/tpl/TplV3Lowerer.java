@@ -1,0 +1,1174 @@
+/*
+ * Copyright (c) 2026 Mariano Barcia
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.pipelineframework.tpl;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+
+import org.pipelineframework.config.source.SourceSpan;
+import org.pipelineframework.config.source.SourceSpanIndex;
+import org.pipelineframework.tpl.TplAst.*;
+import org.pipelineframework.tpl.TplModuleResolver.ResolvedProgram;
+
+/**
+ * Type-checks, stream-shape-checks, exhaustiveness-checks, and lowers a resolved {@code .tpl}
+ * program into the canonical TPF v3 normalized document model.
+ */
+public final class TplV3Lowerer {
+
+    /**
+     * Result of lowering a resolved TPL program into a canonical v3 document map.
+     *
+     * @param document canonical v3 document map consumable by all TPF DSL loaders
+     * @param sourceSpans source-span index mapping lowered symbols back to {@code .tpl} coordinates
+     */
+    public record LoweredResult(Map<String, Object> document, SourceSpanIndex sourceSpans) {
+    }
+
+    private record AspectAttachment(boolean before, String aspectName, String stepName, SourceSpan span) {
+    }
+
+    private record FlowState(String typeName, boolean streaming) {
+    }
+
+    private final ResolvedProgram program;
+    private final Map<String, TypeDecl> typesByName = new LinkedHashMap<>();
+    private final Map<String, String> javaTypeByCanonicalName = new LinkedHashMap<>();
+    private final Map<String, PipelineDecl> pipelinesByName = new LinkedHashMap<>();
+    private final Map<String, ConnectorDecl> connectorsByName = new LinkedHashMap<>();
+    private final Map<String, AspectDecl> aspectsByName = new LinkedHashMap<>();
+    private final Map<String, String> blockAliasToQualifiedId = new LinkedHashMap<>();
+    private final Map<String, String> explicitJavaImports = new LinkedHashMap<>();
+    private final List<String> wildcardJavaPackages = new ArrayList<>();
+    private final SourceSpanIndex.Builder spans = SourceSpanIndex.builder();
+    private final List<AspectAttachment> aspectAttachments = new ArrayList<>();
+
+    private TplV3Lowerer(ResolvedProgram program) {
+        this.program = Objects.requireNonNull(program, "program must not be null");
+    }
+
+    /**
+     * Checks and lowers a resolved {@code .tpl} program into canonical v3 map form.
+     *
+     * @param program resolved program
+     * @return lowered document and source span index
+     */
+    public static LoweredResult lower(ResolvedProgram program) {
+        return new TplV3Lowerer(program).execute();
+    }
+
+    private LoweredResult execute() {
+        indexDeclarations();
+
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("version", 3);
+
+        program.app().ifPresent(app -> {
+            root.put("appName", app.appName());
+            app.transport().ifPresent(t -> root.put("transport", t.toUpperCase(Locale.ROOT)));
+            app.platform().ifPresent(p -> root.put("platform", p.toUpperCase(Locale.ROOT)));
+        });
+        program.modulePackage().ifPresent(pkg -> root.put("basePackage", pkg));
+
+        if (!program.connectors().isEmpty()) {
+            root.put("connectors", lowerConnectors());
+        }
+        if (!program.sources().isEmpty()) {
+            root.put("sources", lowerBoundaries(program.sources(), true));
+        }
+        if (!program.publishes().isEmpty()) {
+            root.put("publish", lowerBoundaries(program.publishes(), false));
+        }
+        if (!program.blockUses().isEmpty()) {
+            Map<String, Object> bindings = lowerBlockBindings();
+            if (!bindings.isEmpty()) {
+                root.put("blockBindings", bindings);
+            }
+        }
+
+        if (!program.types().isEmpty()) {
+            root.put("types", lowerTypes());
+        }
+
+        PipelineDecl mainPipeline = pipelinesByName.get("main");
+        if (mainPipeline != null) {
+            Map<String, Object> contract = new LinkedHashMap<>();
+            contract.put("input", renderTypeRefName(mainPipeline.inputType()));
+            contract.put("output", renderTypeRefName(mainPipeline.outputType()));
+            root.put("contract", contract);
+
+            mainPipeline.inputBoundary().ifPresent(b -> root.put("input", lowerInputBoundary(b, mainPipeline.inputType())));
+            mainPipeline.outputBoundary().ifPresent(b -> root.put("output", lowerOutputBoundary(b, mainPipeline.outputType())));
+        }
+
+        Map<String, Object> nestedPipelines = new LinkedHashMap<>();
+        for (PipelineDecl p : program.pipelines()) {
+            if ("main".equals(p.name())) {
+                continue;
+            }
+            nestedPipelines.put(p.name(), lowerPipelineDefinition(p));
+        }
+        if (!nestedPipelines.isEmpty()) {
+            root.put("pipelines", nestedPipelines);
+        }
+
+        if (mainPipeline != null) {
+            root.put("steps", lowerPipelineSteps(mainPipeline));
+        }
+
+        Map<String, Object> aspects = lowerAspects();
+        if (!aspects.isEmpty()) {
+            root.put("aspects", aspects);
+        }
+
+        return new LoweredResult(root, spans.build());
+    }
+
+    private void indexDeclarations() {
+        for (JavaImportDecl imp : program.javaImports()) {
+            if (imp.wildcard()) {
+                if (!wildcardJavaPackages.contains(imp.packageOrClass())) {
+                    wildcardJavaPackages.add(imp.packageOrClass());
+                }
+            } else {
+                String fqcn = imp.packageOrClass();
+                String simple = fqcn.substring(fqcn.lastIndexOf('.') + 1);
+                String previous = explicitJavaImports.putIfAbsent(simple, fqcn);
+                if (previous != null && !previous.equals(fqcn)) {
+                    throw new TplDiagnosticException(imp.span(),
+                        "Ambiguous Java import for simple name '" + simple + "': '" + previous + "' and '" + fqcn + "'");
+                }
+            }
+        }
+        for (ConnectorDecl c : program.connectors()) {
+            if (connectorsByName.putIfAbsent(c.name(), c) != null) {
+                throw new TplDiagnosticException(c.span(), "Duplicate connector declaration '" + c.name() + "'");
+            }
+            spans.connector(c.name(), c.span());
+        }
+        for (AspectDecl a : program.aspects()) {
+            if (aspectsByName.putIfAbsent(a.name(), a) != null) {
+                throw new TplDiagnosticException(a.span(), "Duplicate aspect declaration '" + a.name() + "'");
+            }
+        }
+        for (BlockUseDecl b : program.blockUses()) {
+            String key = b.alias().orElseGet(() -> {
+                int slash = b.qualifiedId().lastIndexOf('/');
+                return slash >= 0 ? b.qualifiedId().substring(slash + 1) : b.qualifiedId();
+            });
+            String prev = blockAliasToQualifiedId.putIfAbsent(key, b.qualifiedId());
+            if (prev != null && !prev.equals(b.qualifiedId())) {
+                throw new TplDiagnosticException(b.span(),
+                    "Duplicate block alias '" + key + "' for '" + prev + "' and '" + b.qualifiedId() + "'");
+            }
+        }
+        for (TypeDecl t : program.types()) {
+            if (typesByName.putIfAbsent(t.name(), t) != null) {
+                throw new TplDiagnosticException(t.span(), "Duplicate type declaration '" + t.name() + "'");
+            }
+            t.javaClass().ifPresent(java -> javaTypeByCanonicalName.put(t.name(), java));
+            spans.type(t.name(), t.span());
+        }
+        for (PipelineDecl p : program.pipelines()) {
+            if (pipelinesByName.putIfAbsent(p.name(), p) != null) {
+                throw new TplDiagnosticException(p.span(), "Duplicate pipeline declaration '" + p.name() + "'");
+            }
+            spans.pipeline(p.name(), p.span());
+        }
+    }
+
+    private Map<String, Object> lowerConnectors() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (ConnectorDecl c : program.connectors()) {
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("provider", c.provider());
+            entry.put("version", c.version());
+            if (!c.config().isEmpty()) {
+                entry.put("config", lowerValueMap(c.config()));
+            }
+            out.put(c.name(), entry);
+        }
+        return out;
+    }
+
+    private Map<String, Object> lowerBoundaries(List<BoundaryDecl> decls, boolean isSource) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (BoundaryDecl d : decls) {
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("kind", d.kind());
+            entry.put("provider", d.provider());
+            Map<String, Object> rawConfig = lowerValueMap(d.config());
+            Map<String, Object> location = new LinkedHashMap<>();
+            Map<String, Object> naming = new LinkedHashMap<>();
+            Map<String, Object> payload = new LinkedHashMap<>();
+
+            for (var kv : rawConfig.entrySet()) {
+                String k = kv.getKey();
+                Object v = kv.getValue();
+                if (("root".equals(k) || "prefix".equals(k) || "bucket".equals(k)) && !rawConfig.containsKey("location")) {
+                    location.put(k, v);
+                } else if (!isSource && "keyTemplate".equals(k) && !rawConfig.containsKey("naming")) {
+                    naming.put(k, v);
+                } else if (!isSource && "contentType".equals(k) && !rawConfig.containsKey("payload")) {
+                    payload.put(k, v);
+                } else if (isSource && "include".equals(k) && !rawConfig.containsKey("filter")) {
+                    entry.put("filter", Map.of("include", v));
+                } else {
+                    entry.put(k, v);
+                }
+            }
+            if (!location.isEmpty()) {
+                entry.put("location", location);
+            }
+            if (!naming.isEmpty()) {
+                entry.put("naming", naming);
+            }
+            if (!payload.isEmpty()) {
+                entry.put("payload", payload);
+            }
+            out.put(d.name(), entry);
+        }
+        return out;
+    }
+
+    private Map<String, Object> lowerInputBoundary(PipelineBoundary b, TypeRef rootInput) {
+        if ("subscription".equals(b.kind())) {
+            return Map.of("subscription", Map.of("publication", b.target()));
+        }
+        Map<String, Object> input = new LinkedHashMap<>();
+        input.put("from", b.target());
+        Map<String, Object> emits = new LinkedHashMap<>();
+        String typeName = renderTypeRefName(rootInput);
+        String javaType = b.javaType()
+            .map(ref -> resolveJavaSymbol(ref, b.span()))
+            .orElseGet(() -> javaTypeByCanonicalName.getOrDefault(typeName,
+                program.modulePackage().map(pkg -> pkg + ".domain." + typeName).orElse(typeName)));
+        emits.put("type", javaType);
+        emits.put("typeName", typeName);
+        b.mapper().ifPresent(m -> emits.put("mapper", resolveJavaSymbol(m, b.span())));
+        input.put("emits", emits);
+        b.options().forEach((k, v) -> input.put(k, lowerValue(v)));
+        return input;
+    }
+
+    private Map<String, Object> lowerOutputBoundary(PipelineBoundary b, TypeRef rootOutput) {
+        if ("checkpoint".equals(b.kind())) {
+            return Map.of("checkpoint", Map.of("publication", b.target()));
+        }
+        Map<String, Object> output = new LinkedHashMap<>();
+        output.put("to", b.target());
+        Map<String, Object> consumes = new LinkedHashMap<>();
+        String typeName = renderTypeRefName(rootOutput);
+        String javaType = b.javaType()
+            .map(ref -> resolveJavaSymbol(ref, b.span()))
+            .orElseGet(() -> javaTypeByCanonicalName.getOrDefault(typeName,
+                program.modulePackage().map(pkg -> pkg + ".domain." + typeName).orElse(typeName)));
+        consumes.put("type", javaType);
+        consumes.put("typeName", typeName);
+        b.mapper().ifPresent(m -> consumes.put("mapper", resolveJavaSymbol(m, b.span())));
+        output.put("consumes", consumes);
+        b.options().forEach((k, v) -> output.put(k, lowerValue(v)));
+        return output;
+    }
+
+    private Map<String, Object> lowerBlockBindings() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (BlockUseDecl b : program.blockUses()) {
+            if (b.bindings().isEmpty()) {
+                continue;
+            }
+            Map<String, Object> reqs = new LinkedHashMap<>();
+            for (var entry : b.bindings().entrySet()) {
+                Object val = lowerValue(entry.getValue());
+                if (val instanceof Map<?, ?> map) {
+                    Map<String, Object> resolved = new LinkedHashMap<>();
+                    for (var kv : map.entrySet()) {
+                        String k = String.valueOf(kv.getKey());
+                        Object v = kv.getValue();
+                        if ("commandIdGenerator".equals(k) && v instanceof String s) {
+                            resolved.put(k, resolveJavaSymbol(s, entry.getValue().span()));
+                        } else {
+                            resolved.put(k, v);
+                        }
+                    }
+                    reqs.put(entry.getKey(), resolved);
+                } else {
+                    reqs.put(entry.getKey(), val);
+                }
+            }
+            out.put(b.qualifiedId(), reqs);
+        }
+        return out;
+    }
+
+    private Map<String, Object> lowerTypes() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (TypeDecl decl : program.types()) {
+            Map<String, Object> entry = new LinkedHashMap<>();
+            decl.javaClass().ifPresent(java -> entry.put("java", java));
+            switch (decl) {
+                case RecordDecl r -> {
+                    List<Object> fields = new ArrayList<>();
+                    for (FieldDecl f : r.fields()) {
+                        fields.add(lowerField(f));
+                    }
+                    entry.put("fields", fields);
+                    if (!r.mappings().isEmpty()) {
+                        entry.put("mappings", lowerMappings(r.mappings()));
+                    }
+                }
+                case WrapDecl w -> {
+                    entry.put("wraps", renderTypeRefName(w.wrappedType()));
+                    w.constraints().forEach((k, v) -> entry.put(k, lowerValue(v)));
+                    if (!w.mappings().isEmpty()) {
+                        entry.put("mappings", lowerMappings(w.mappings()));
+                    }
+                }
+                case AliasDecl a -> entry.put("alias", renderTypeRefName(a.targetType()));
+                case UnionDecl u -> {
+                    Map<String, Object> variants = new LinkedHashMap<>();
+                    for (UnionVariantDecl v : u.variants()) {
+                        variants.put(v.discriminator(), renderTypeRefName(v.payloadType()));
+                    }
+                    entry.put("variants", variants);
+                }
+            }
+            out.put(decl.name(), entry);
+        }
+        return out;
+    }
+
+    private Object lowerField(FieldDecl field) {
+        TypeRef ref = field.type();
+        String typeStr = renderTypeRefName(ref);
+        if (ref.repeated()) {
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("name", field.name());
+            map.put("repeated", typeStr);
+            ref.minItems().ifPresent(min -> map.put("minItems", min));
+            ref.maxItems().ifPresent(max -> map.put("maxItems", max));
+            return map;
+        }
+        if (field.optionalPresence() || ref.nullable() || !field.constraints().isEmpty()) {
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("name", field.name());
+            map.put("type", typeStr);
+            if (field.optionalPresence()) {
+                map.put("presence", "OPTIONAL");
+            }
+            if (ref.nullable()) {
+                map.put("nullability", "NULLABLE");
+            }
+            field.constraints().forEach((k, v) -> map.put(k, lowerValue(v)));
+            return map;
+        }
+        return List.of(field.name(), typeStr);
+    }
+
+    private Map<String, Object> lowerMappings(List<MappingAnnotation> mappings) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (MappingAnnotation m : mappings) {
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("type", resolveJavaSymbol(m.targetClass(), m.span()));
+            m.mapperClass().ifPresent(mapper -> entry.put("mapper", resolveJavaSymbol(mapper, m.span())));
+            out.put(m.surface(), entry);
+        }
+        return out;
+    }
+
+    private Map<String, Object> lowerPipelineDefinition(PipelineDecl pipeline) {
+        Map<String, Object> def = new LinkedHashMap<>();
+        def.put("input", renderTypeRefName(pipeline.inputType()));
+        def.put("output", renderTypeRefName(pipeline.outputType()));
+        def.put("steps", lowerPipelineSteps(pipeline));
+        return def;
+    }
+
+    private List<Map<String, Object>> lowerPipelineSteps(PipelineDecl pipeline) {
+        List<Map<String, Object>> ordinarySteps = new ArrayList<>();
+        List<Map<String, Object>> deferredTailRecurses = new ArrayList<>();
+        Set<String> seenStepNames = new LinkedHashSet<>();
+
+        String rootInput = renderTypeRefName(pipeline.inputType());
+        String rootOutput = renderTypeRefName(pipeline.outputType());
+
+        FlowState finalState = lowerFlow(
+            pipeline,
+            pipeline.flow(),
+            new FlowState(rootInput, false),
+            Optional.empty(),
+            Optional.of(rootOutput),
+            ordinarySteps,
+            deferredTailRecurses,
+            seenStepNames,
+            false);
+
+        if (finalState != null && !finalState.typeName().equals(rootOutput) && !isVariantOfUnion(finalState.typeName(), rootOutput)) {
+            throw new TplDiagnosticException(
+                pipeline.span(),
+                "Pipeline '" + pipeline.name() + "' ends with type '" + finalState.typeName()
+                    + "' which does not match declared output '" + rootOutput + "'");
+        }
+
+        List<Map<String, Object>> allSteps = new ArrayList<>(ordinarySteps.size() + deferredTailRecurses.size());
+        allSteps.addAll(ordinarySteps);
+        allSteps.addAll(deferredTailRecurses);
+        return allSteps;
+    }
+
+    private FlowState lowerFlow(
+        PipelineDecl enclosingPipeline,
+        FlowChain flow,
+        FlowState initialState,
+        Optional<UnionAcceptHint> firstStepAcceptHint,
+        Optional<String> expectedExitType,
+        List<Map<String, Object>> stepsOut,
+        List<Map<String, Object>> deferredTailRecurses,
+        Set<String> seenStepNames,
+        boolean insideTerminalArm
+    ) {
+        FlowState state = initialState;
+        Optional<UnionAcceptHint> pendingHint = firstStepAcceptHint;
+        List<Stage> stages = flow.stages();
+        for (int i = 0; i < stages.size(); i++) {
+            Stage stage = stages.get(i);
+            boolean isLast = i == stages.size() - 1;
+            Optional<String> stageExpectedOutput = isLast
+                ? expectedExitType
+                : peekNextRequiredInput(stages.get(i + 1));
+            if (stage instanceof StepStage step) {
+                state = lowerStepStage(
+                    enclosingPipeline, step, state, pendingHint, stageExpectedOutput,
+                    insideTerminalArm && isLast && step.verb() == StepVerb.RECURSE ? deferredTailRecurses : stepsOut,
+                    seenStepNames);
+                pendingHint = Optional.empty();
+            } else if (stage instanceof MatchStage match) {
+                state = lowerMatchStage(
+                    enclosingPipeline, match, state, stageExpectedOutput,
+                    stepsOut, deferredTailRecurses, seenStepNames);
+                pendingHint = Optional.empty();
+            }
+        }
+        return state;
+    }
+
+    private Optional<String> peekNextRequiredInput(Stage nextStage) {
+        if (nextStage instanceof StepStage nextStep) {
+            if (nextStep.verb() == StepVerb.CALL && nextStep.target().isPresent()) {
+                PipelineDecl targetPipe = pipelinesByName.get(nextStep.target().orElseThrow());
+                if (targetPipe != null) {
+                    return Optional.of(renderTypeRefName(targetPipe.inputType()));
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    private record UnionAcceptHint(String unionTypeName, String acceptedVariantType) {
+    }
+
+    private FlowState lowerStepStage(
+        PipelineDecl enclosingPipeline,
+        StepStage step,
+        FlowState inState,
+        Optional<UnionAcceptHint> acceptHint,
+        Optional<String> expectedOutput,
+        List<Map<String, Object>> stepsOut,
+        Set<String> seenStepNames
+    ) {
+        String stepName = resolveStepName(step);
+        if (!seenStepNames.add(stepName)) {
+            throw new TplDiagnosticException(step.span(),
+                "Duplicate step name '" + stepName + "' in pipeline '" + enclosingPipeline.name()
+                    + "'; add an explicit 'as \"...\"' display name to disambiguate");
+        }
+        spans.step(enclosingPipeline.name(), stepName, step.span());
+
+        String inputTypeName = acceptHint.map(UnionAcceptHint::unionTypeName).orElse(inState.typeName());
+        String effectiveJavaInputLogical = acceptHint.map(UnionAcceptHint::acceptedVariantType).orElse(inState.typeName());
+        String outputTypeName = resolveStepOutputType(enclosingPipeline, step, inState.typeName(), expectedOutput);
+
+        String cardinality = cardinalityFor(step.verb());
+        boolean outStreaming = applyStreamingShape(step.verb(), inState.streaming(), step.span());
+
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("name", stepName);
+
+        switch (step.verb()) {
+            case MAP, TAP, FLAT_MAP, REDUCE, STREAM -> {
+                String rawTarget = step.target().orElseThrow(() ->
+                    new TplDiagnosticException(step.span(), "." + step.verb().name().toLowerCase(Locale.ROOT) + "(...) requires a target"));
+                // If target looks like a Java class (PascalCase or dotted or imported), emit service:
+                Optional<String> javaService = resolveOptionalServiceClass(rawTarget, step.span());
+                javaService.ifPresent(svc -> map.put("service", svc));
+            }
+            case QUERY, QUERY_STREAM -> {
+                map.put("kind", "query");
+                populateConnectorOperation(step, map);
+            }
+            case COMMAND -> {
+                map.put("kind", "command");
+                populateCommandOperation(step, map);
+            }
+            case DYNAMIC -> {
+                Map<String, Object> op = new LinkedHashMap<>();
+                op.put("mode", "dynamic");
+                ValueExpr fromVal = step.namedArgs().get("from");
+                if (fromVal == null) {
+                    throw new TplDiagnosticException(step.span(), ".dynamic(...) requires 'from = \"<step name>\"'");
+                }
+                op.put("from", lowerValue(fromVal));
+                map.put("operation", op);
+            }
+            case CALL -> {
+                String rawRef = step.target().orElseThrow(() ->
+                    new TplDiagnosticException(step.span(), ".call(...) requires a pipeline or block name"));
+                String resolvedRef = blockAliasToQualifiedId.getOrDefault(rawRef, rawRef);
+                map.put("pipeline", resolvedRef);
+            }
+            case RECURSE -> map.put("pipeline", "self");
+        }
+
+        map.put("cardinality", cardinality);
+        map.put("input", inputTypeName);
+        if (acceptHint.isPresent()) {
+            map.put("accepts", List.of(acceptHint.orElseThrow().acceptedVariantType()));
+        }
+        map.put("output", outputTypeName);
+
+        // Emit java: { input, output } only when types have explicit java bindings (keeps Polyglot 100% class-free!)
+        String javaIn = javaTypeByCanonicalName.get(effectiveJavaInputLogical);
+        String javaOut = javaTypeByCanonicalName.get(outputTypeName);
+        if (javaIn != null && javaOut != null) {
+            Map<String, Object> javaMap = new LinkedHashMap<>();
+            javaMap.put("input", javaIn);
+            javaMap.put("output", javaOut);
+            map.put("java", javaMap);
+        }
+
+        // Extra named args (e.g. config, callables, operator, etc.)
+        for (var entry : step.namedArgs().entrySet()) {
+            String key = entry.getKey();
+            if (isHandledNamedArg(step.verb(), key)) {
+                continue;
+            }
+            map.put(key, lowerValue(entry.getValue()));
+        }
+
+        // Apply postfix modifiers
+        for (StepModifier mod : step.modifiers()) {
+            switch (mod) {
+                case CaptureModifier cap -> map.put("capture", Map.of("keyFields", cap.keyFields()));
+                case AwaitModifier aw -> map.put("await", lowerAwaitModifier(aw));
+                case AspectModifier asp -> {
+                    if (!aspectsByName.containsKey(asp.aspectName())) {
+                        throw new TplDiagnosticException(asp.span(),
+                            "Unknown aspect '" + asp.aspectName() + "' (declare 'aspect " + asp.aspectName() + " = ...')");
+                    }
+                    aspectAttachments.add(new AspectAttachment(asp.before(), asp.aspectName(), stepName, asp.span()));
+                }
+                case MapperModifier mm -> {
+                    String resolved = resolveJavaSymbol(mm.mapperRef(), mm.span());
+                    map.put(mm.inbound() ? "inboundMapper" : "outboundMapper", resolved);
+                }
+                case TerminalModifier ignored -> map.put("terminal", true);
+            }
+        }
+
+        stepsOut.add(map);
+        return new FlowState(outputTypeName, outStreaming);
+    }
+
+    private void populateConnectorOperation(StepStage step, Map<String, Object> map) {
+        String using = step.connectorName()
+            .or(() -> stringArg(step.namedArgs(), "using"))
+            .orElseThrow(() -> new TplDiagnosticException(step.span(),
+                ".query(...) requires a connector binding (e.g. .query(github.observe@1) or .query(using = \"llm.decide\", operation = \"decide\"))"));
+        String op = step.operationName()
+            .or(() -> stringArg(step.namedArgs(), "operation"))
+            .or(() -> stringArg(step.namedArgs(), "op"))
+            .orElseThrow(() -> new TplDiagnosticException(step.span(), ".query(...) requires an operation name"));
+        int version = step.operationVersion()
+            .or(() -> intArg(step.namedArgs(), "operationVersion"))
+            .or(() -> intArg(step.namedArgs(), "version"))
+            .orElse(1);
+        map.put("using", using);
+        map.put("operation", op);
+        map.put("operationVersion", version);
+    }
+
+    private void populateCommandOperation(StepStage step, Map<String, Object> map) {
+        Optional<String> usingOpt = step.connectorName().or(() -> stringArg(step.namedArgs(), "using"));
+        Optional<String> opOpt = step.operationName()
+            .or(() -> stringArg(step.namedArgs(), "operation"))
+            .or(() -> stringArg(step.namedArgs(), "op"));
+        if (usingOpt.isPresent()) {
+            map.put("using", usingOpt.orElseThrow());
+            map.put("operation", opOpt.orElseThrow(() ->
+                new TplDiagnosticException(step.span(), ".command(...) with a connector requires an operation name")));
+            int version = step.operationVersion()
+                .or(() -> intArg(step.namedArgs(), "operationVersion"))
+                .or(() -> intArg(step.namedArgs(), "version"))
+                .orElse(1);
+            map.put("operationVersion", version);
+        } else if (opOpt.isPresent()) {
+            // Native command shorthand (e.g. command: archive-invoice)
+            map.put("command", opOpt.orElseThrow());
+        } else {
+            throw new TplDiagnosticException(step.span(), ".command(...) requires a connector operation or native command name");
+        }
+        ValueExpr idGen = step.namedArgs().getOrDefault("id", step.namedArgs().get("commandIdGenerator"));
+        if (idGen != null) {
+            map.put("commandIdGenerator", resolveJavaSymbol(asIdentOrString(idGen), idGen.span()));
+        }
+        ValueExpr dup = step.namedArgs().getOrDefault("duplicates", step.namedArgs().get("duplicatePolicy"));
+        if (dup != null) {
+            map.put("duplicatePolicy", normalizeDuplicatePolicy(asIdentOrString(dup), dup.span()));
+        }
+        ValueExpr policy = step.namedArgs().get("policy");
+        if (policy != null) {
+            map.put("policy", lowerValue(policy));
+        }
+    }
+
+    private Map<String, Object> lowerAwaitModifier(AwaitModifier aw) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (var entry : aw.args().entrySet()) {
+            String key = entry.getKey();
+            ValueExpr val = entry.getValue();
+            switch (key) {
+                case "immediate", "operationOutput" -> {
+                    if (val instanceof IdentVal id) {
+                        Map<String, Object> opOut = new LinkedHashMap<>();
+                        opOut.put("type", id.value());
+                        String java = javaTypeByCanonicalName.get(id.value());
+                        if (java != null) {
+                            opOut.put("java", java);
+                        }
+                        out.put("operationOutput", opOut);
+                    } else {
+                        out.put("operationOutput", lowerValue(val));
+                    }
+                }
+                case "timeout" -> out.put("timeout", lowerValue(val));
+                case "idempotency" -> {
+                    if (val instanceof ListVal list) {
+                        out.put("idempotency", Map.of("fields", lowerValue(list)));
+                    } else {
+                        out.put("idempotency", lowerValue(val));
+                    }
+                }
+                case "correlation" -> {
+                    if (val instanceof IdentVal || val instanceof StringVal) {
+                        out.put("correlation", Map.of("strategy", asIdentOrString(val)));
+                    } else {
+                        out.put("correlation", lowerValue(val));
+                    }
+                }
+                case "transport", "via" -> out.put("transport", lowerAwaitTransport(val));
+                case "callback" -> out.put("callback", lowerAwaitCallback(val));
+                case "completion" -> out.put("completion", lowerAwaitCompletion(val));
+                default -> out.put(key, lowerValue(val));
+            }
+        }
+        return out;
+    }
+
+    private Object lowerAwaitTransport(ValueExpr val) {
+        if (val instanceof IdentVal id) {
+            return Map.of("type", normalizeTransportName(id.value()));
+        }
+        if (val instanceof StringVal str) {
+            return Map.of("type", str.value());
+        }
+        if (val instanceof CallVal call) {
+            Map<String, Object> transport = new LinkedHashMap<>();
+            transport.put("type", normalizeTransportName(call.callee()));
+            for (var e : call.namedArgs().entrySet()) {
+                if ("group".equals(e.getKey())) {
+                    transport.put("consumer", Map.of("group", lowerValue(e.getValue())));
+                } else {
+                    transport.put(e.getKey(), lowerValue(e.getValue()));
+                }
+            }
+            return transport;
+        }
+        return lowerValue(val);
+    }
+
+    private Object lowerAwaitCallback(ValueExpr val) {
+        if (val instanceof CallVal call) {
+            Map<String, Object> cb = new LinkedHashMap<>();
+            cb.put("name", call.callee());
+            for (var e : call.namedArgs().entrySet()) {
+                String k = e.getKey();
+                if ("endpoint".equals(k) || "endpointResolver".equals(k)) {
+                    cb.put("endpointResolver", resolveJavaSymbol(asIdentOrString(e.getValue()), e.getValue().span()));
+                } else if ("auth".equals(k) || "authenticator".equals(k)) {
+                    cb.put("authenticator", resolveJavaSymbol(asIdentOrString(e.getValue()), e.getValue().span()));
+                } else {
+                    cb.put(k, lowerValue(e.getValue()));
+                }
+            }
+            return cb;
+        }
+        return lowerValue(val);
+    }
+
+    private Object lowerAwaitCompletion(ValueExpr val) {
+        if (val instanceof PipeVal pipe) {
+            Map<String, Object> comp = new LinkedHashMap<>();
+            String typeName = asIdentOrString(pipe.left());
+            comp.put("type", typeName);
+            comp.put("projector", resolveJavaSymbol(asIdentOrString(pipe.right()), pipe.right().span()));
+            return comp;
+        }
+        if (val instanceof MapVal map) {
+            Map<String, Object> comp = new LinkedHashMap<>();
+            for (var e : map.entries().entrySet()) {
+                if ("projector".equals(e.getKey())) {
+                    comp.put("projector", resolveJavaSymbol(asIdentOrString(e.getValue()), e.getValue().span()));
+                } else {
+                    comp.put(e.getKey(), lowerValue(e.getValue()));
+                }
+            }
+            return comp;
+        }
+        return lowerValue(val);
+    }
+
+    private FlowState lowerMatchStage(
+        PipelineDecl enclosingPipeline,
+        MatchStage match,
+        FlowState inState,
+        Optional<String> expectedOutput,
+        List<Map<String, Object>> stepsOut,
+        List<Map<String, Object>> deferredTailRecurses,
+        Set<String> seenStepNames
+    ) {
+        TypeDecl inputDecl = typesByName.get(inState.typeName());
+        if (!(inputDecl instanceof UnionDecl union)) {
+            throw new TplDiagnosticException(match.span(),
+                ".match requires a declared union input, but current flow type is '" + inState.typeName() + "'");
+        }
+
+        Map<String, UnionVariantDecl> variantsByDisc = new LinkedHashMap<>();
+        for (UnionVariantDecl v : union.variants()) {
+            variantsByDisc.put(v.discriminator(), v);
+        }
+
+        Set<String> covered = new LinkedHashSet<>();
+        boolean hasBypassOrTerminalPassThrough = match.arms().stream()
+            .anyMatch(a -> a.body() instanceof BypassArm || (a.body() instanceof TerminalArm t && t.flow().isEmpty()));
+
+        Optional<String> targetUnionOpt = match.explicitTargetUnion()
+            .or(() -> expectedOutput.filter(this::isUnionType));
+
+        Set<String> armOutputTypes = new LinkedHashSet<>();
+        Boolean convergedStreaming = null;
+
+        for (MatchArm arm : match.arms()) {
+            UnionVariantDecl variant = variantsByDisc.get(arm.variantName());
+            if (variant == null) {
+                throw new TplDiagnosticException(arm.span(),
+                    "Unknown variant '" + arm.variantName() + "' for union '" + union.name()
+                        + "' (declared variants: " + String.join(", ", variantsByDisc.keySet()) + ")");
+            }
+            if (!covered.add(arm.variantName())) {
+                throw new TplDiagnosticException(arm.span(),
+                    "Duplicate match arm for variant '" + arm.variantName() + "' of union '" + union.name() + "'");
+            }
+            String variantPayloadType = renderTypeRefName(variant.payloadType());
+            Optional<UnionAcceptHint> hint = hasBypassOrTerminalPassThrough
+                ? Optional.of(new UnionAcceptHint(union.name(), variantPayloadType))
+                : Optional.empty();
+
+            switch (arm.body()) {
+                case BypassArm ignored -> {
+                    armOutputTypes.add(variantPayloadType);
+                    convergedStreaming = mergeStreaming(convergedStreaming, inState.streaming(), arm.span());
+                }
+                case TerminalArm term -> {
+                    if (term.flow().isPresent()) {
+                        FlowChain termFlow = term.flow().orElseThrow();
+                        boolean singleRecurse = termFlow.stages().size() == 1
+                            && termFlow.stages().get(0) instanceof StepStage ss
+                            && ss.verb() == StepVerb.RECURSE;
+                        Optional<UnionAcceptHint> termHint = singleRecurse
+                            ? Optional.of(new UnionAcceptHint(union.name(), variantPayloadType))
+                            : hint;
+                        lowerFlow(
+                            enclosingPipeline,
+                            termFlow,
+                            new FlowState(variantPayloadType, inState.streaming()),
+                            termHint,
+                            Optional.of(renderTypeRefName(enclosingPipeline.outputType())),
+                            stepsOut,
+                            deferredTailRecurses,
+                            seenStepNames,
+                            true);
+                    }
+                    // Terminal arm exits enclosing pipeline; does not contribute to post-match convergence
+                }
+                case FlowArm flowArm -> {
+                    Optional<String> armExpected = targetUnionOpt.isPresent() ? Optional.empty() : expectedOutput;
+                    FlowState armEnd = lowerFlow(
+                        enclosingPipeline,
+                        flowArm.flow(),
+                        new FlowState(variantPayloadType, inState.streaming()),
+                        hint,
+                        armExpected,
+                        stepsOut,
+                        deferredTailRecurses,
+                        seenStepNames,
+                        false);
+                    if (armEnd != null) {
+                        armOutputTypes.add(armEnd.typeName());
+                        convergedStreaming = mergeStreaming(convergedStreaming, armEnd.streaming(), arm.span());
+                    }
+                }
+            }
+        }
+
+        // Exhaustiveness check
+        List<String> missing = new ArrayList<>();
+        for (String disc : variantsByDisc.keySet()) {
+            if (!covered.contains(disc)) {
+                missing.add(disc);
+            }
+        }
+        if (!missing.isEmpty()) {
+            throw new TplDiagnosticException(match.span(),
+                "Non-exhaustive .match on union '" + union.name() + "'; missing variant(s): "
+                    + String.join(", ", missing));
+        }
+
+        if (armOutputTypes.isEmpty()) {
+            // Every arm was terminal
+            return new FlowState(renderTypeRefName(enclosingPipeline.outputType()), inState.streaming());
+        }
+
+        boolean outStreaming = convergedStreaming != null ? convergedStreaming : inState.streaming();
+        if (armOutputTypes.size() == 1) {
+            String singleType = armOutputTypes.iterator().next();
+            if (match.explicitTargetUnion().isPresent()) {
+                String targetUnion = match.explicitTargetUnion().orElseThrow();
+                validateAllFitUnion(match.span(), armOutputTypes, targetUnion);
+                return new FlowState(targetUnion, outStreaming);
+            }
+            return new FlowState(singleType, outStreaming);
+        }
+
+        // Heterogeneous arm outputs: require explicit or inferred target union!
+        if (targetUnionOpt.isPresent()) {
+            String targetUnion = targetUnionOpt.orElseThrow();
+            validateAllFitUnion(match.span(), armOutputTypes, targetUnion);
+            return new FlowState(targetUnion, outStreaming);
+        }
+
+        throw new TplDiagnosticException(match.span(),
+            "Heterogeneous .match arm output types " + armOutputTypes
+                + " require an explicit target union (e.g. '.match -> TargetUnion { ... }') so wire identity stays explicit");
+    }
+
+    private void validateAllFitUnion(SourceSpan span, Set<String> armTypes, String targetUnionName) {
+        TypeDecl targetDecl = typesByName.get(targetUnionName);
+        if (!(targetDecl instanceof UnionDecl union)) {
+            throw new TplDiagnosticException(span,
+                "Target convergence type '" + targetUnionName + "' is not a declared union");
+        }
+        Set<String> allowedPayloads = new LinkedHashSet<>();
+        for (UnionVariantDecl v : union.variants()) {
+            allowedPayloads.add(renderTypeRefName(v.payloadType()));
+        }
+        for (String armType : armTypes) {
+            if (!armType.equals(targetUnionName) && !allowedPayloads.contains(armType)) {
+                throw new TplDiagnosticException(span,
+                    "Match arm produces '" + armType + "', which is not a variant payload of target union '"
+                        + targetUnionName + "' (variants: " + allowedPayloads + ")");
+            }
+        }
+    }
+
+    private boolean isUnionType(String typeName) {
+        return typesByName.get(typeName) instanceof UnionDecl;
+    }
+
+    private boolean isVariantOfUnion(String candidateType, String possibleUnionName) {
+        if (!(typesByName.get(possibleUnionName) instanceof UnionDecl union)) {
+            return false;
+        }
+        for (UnionVariantDecl v : union.variants()) {
+            if (renderTypeRefName(v.payloadType()).equals(candidateType)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean mergeStreaming(Boolean existing, boolean next, SourceSpan span) {
+        if (existing == null) {
+            return next;
+        }
+        if (existing != next) {
+            throw new TplDiagnosticException(span,
+                "Match arms cannot mix Uni and Multi stream shapes (saw both streaming and non-streaming arms)");
+        }
+        return existing;
+    }
+
+    private String resolveStepName(StepStage step) {
+        if (step.explicitName().isPresent()) {
+            return step.explicitName().orElseThrow();
+        }
+        return switch (step.verb()) {
+            case QUERY, QUERY_STREAM, COMMAND -> {
+                String conn = step.connectorName().or(() -> stringArg(step.namedArgs(), "using")).orElse("command");
+                String op = step.operationName()
+                    .or(() -> stringArg(step.namedArgs(), "operation"))
+                    .or(() -> stringArg(step.namedArgs(), "op"))
+                    .orElse("execute");
+                yield TplNaming.deriveOperationStepName(conn, op);
+            }
+            case DYNAMIC -> {
+                String from = stringArg(step.namedArgs(), "from").orElse("dynamic");
+                yield "Invoke " + from;
+            }
+            case RECURSE -> "Recurse";
+            case MAP, TAP, FLAT_MAP, REDUCE, STREAM, CALL -> TplNaming.deriveStepName(
+                step.target().orElseThrow(() -> new TplDiagnosticException(step.span(), "Step requires a target")));
+        };
+    }
+
+    private String resolveStepOutputType(
+        PipelineDecl enclosingPipeline,
+        StepStage step,
+        String currentInputType,
+        Optional<String> expectedOutput
+    ) {
+        if (step.explicitOutputType().isPresent()) {
+            return renderTypeRefName(step.explicitOutputType().orElseThrow());
+        }
+        if (step.verb() == StepVerb.TAP) {
+            return currentInputType;
+        }
+        if (step.verb() == StepVerb.RECURSE) {
+            return renderTypeRefName(enclosingPipeline.outputType());
+        }
+        if (step.verb() == StepVerb.CALL && step.target().isPresent()) {
+            PipelineDecl targetPipe = pipelinesByName.get(step.target().orElseThrow());
+            if (targetPipe != null) {
+                return renderTypeRefName(targetPipe.outputType());
+            }
+        }
+        if (expectedOutput.isPresent()) {
+            return expectedOutput.orElseThrow();
+        }
+        throw new TplDiagnosticException(step.span(),
+            "Cannot infer output type for step '" + resolveStepName(step)
+                + "'; specify '-> OutputType' explicitly");
+    }
+
+    private String cardinalityFor(StepVerb verb) {
+        return switch (verb) {
+            case MAP, QUERY, COMMAND, DYNAMIC, CALL, RECURSE -> "ONE_TO_ONE";
+            case TAP -> "SIDE_EFFECT";
+            case FLAT_MAP, QUERY_STREAM -> "ONE_TO_MANY";
+            case REDUCE -> "MANY_TO_ONE";
+            case STREAM -> "MANY_TO_MANY";
+        };
+    }
+
+    private boolean applyStreamingShape(StepVerb verb, boolean currentStreaming, SourceSpan span) {
+        return switch (verb) {
+            case FLAT_MAP, QUERY_STREAM -> true;
+            case REDUCE -> false;
+            case STREAM -> true;
+            default -> currentStreaming;
+        };
+    }
+
+    private Map<String, Object> lowerAspects() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        Map<String, List<String>> afterSteps = new LinkedHashMap<>();
+        Map<String, List<String>> beforeSteps = new LinkedHashMap<>();
+
+        for (AspectAttachment att : aspectAttachments) {
+            if (att.before()) {
+                beforeSteps.computeIfAbsent(att.aspectName(), k -> new ArrayList<>()).add(att.stepName());
+            } else {
+                afterSteps.computeIfAbsent(att.aspectName(), k -> new ArrayList<>()).add(att.stepName());
+            }
+        }
+
+        for (AspectDecl decl : program.aspects()) {
+            List<String> after = afterSteps.getOrDefault(decl.name(), List.of());
+            List<String> before = beforeSteps.getOrDefault(decl.name(), List.of());
+            if (!after.isEmpty() && !before.isEmpty()) {
+                throw new TplDiagnosticException(decl.span(),
+                    "Aspect '" + decl.name() + "' cannot be attached both .before and .after in the same aspect declaration");
+            }
+            Map<String, Object> aspect = new LinkedHashMap<>();
+            aspect.put("enabled", true);
+            aspect.put("scope", "STEPS");
+            aspect.put("position", !before.isEmpty() ? "BEFORE_STEP" : "AFTER_STEP");
+            Map<String, Object> cfg = new LinkedHashMap<>(lowerValueMap(decl.config()));
+            List<String> targets = !before.isEmpty() ? before : after;
+            if (!targets.isEmpty()) {
+                cfg.put("targetSteps", targets);
+            }
+            cfg.put("pluginImplementationClass", resolveJavaSymbol(decl.implementationClass(), decl.span()));
+            aspect.put("config", cfg);
+            out.put(decl.name(), aspect);
+        }
+        return out;
+    }
+
+    private Optional<String> resolveOptionalServiceClass(String rawTarget, SourceSpan span) {
+        if (rawTarget.contains(".")) {
+            return Optional.of(rawTarget);
+        }
+        if (explicitJavaImports.containsKey(rawTarget)) {
+            return Optional.of(explicitJavaImports.get(rawTarget));
+        }
+        if (!rawTarget.isEmpty() && Character.isUpperCase(rawTarget.charAt(0))) {
+            // Java service class referenced by simple name via wildcard import or module package
+            return Optional.of(resolveJavaSymbol(rawTarget, span));
+        }
+        // Lowercase camelCase identifier => class-free polyglot handler symbol (ADR-0092)
+        return Optional.empty();
+    }
+
+    private String resolveJavaSymbol(String symbol, SourceSpan span) {
+        if (symbol.contains(".")) {
+            return symbol;
+        }
+        String explicit = explicitJavaImports.get(symbol);
+        if (explicit != null) {
+            return explicit;
+        }
+        if (wildcardJavaPackages.size() == 1) {
+            return wildcardJavaPackages.get(0) + "." + symbol;
+        }
+        if (wildcardJavaPackages.size() > 1) {
+            throw new TplDiagnosticException(span,
+                "Ambiguous Java class '" + symbol + "' across multiple wildcard imports " + wildcardJavaPackages
+                    + "; add an explicit 'import java <pkg>." + symbol + "' or use its fully-qualified name");
+        }
+        if (program.modulePackage().isPresent()) {
+            return program.modulePackage().orElseThrow() + "." + symbol;
+        }
+        return symbol;
+    }
+
+    private static boolean isHandledNamedArg(StepVerb verb, String key) {
+        return switch (verb) {
+            case QUERY, QUERY_STREAM -> Set.of("using", "operation", "op", "operationVersion", "version").contains(key);
+            case COMMAND -> Set.of(
+                "using", "operation", "op", "operationVersion", "version",
+                "id", "commandIdGenerator", "duplicates", "duplicatePolicy", "policy").contains(key);
+            case DYNAMIC -> "from".equals(key);
+            default -> false;
+        };
+    }
+
+    private static Optional<String> stringArg(Map<String, ValueExpr> args, String key) {
+        ValueExpr v = args.get(key);
+        if (v == null) {
+            return Optional.empty();
+        }
+        return Optional.of(asIdentOrString(v));
+    }
+
+    private static Optional<Integer> intArg(Map<String, ValueExpr> args, String key) {
+        ValueExpr v = args.get(key);
+        if (v instanceof IntVal iv) {
+            return Optional.of((int) iv.value());
+        }
+        return Optional.empty();
+    }
+
+    private static String asIdentOrString(ValueExpr expr) {
+        if (expr instanceof StringVal s) {
+            return s.value();
+        }
+        if (expr instanceof IdentVal id) {
+            return id.value();
+        }
+        throw new TplDiagnosticException(expr.span(), "Expected identifier or string literal");
+    }
+
+    private static String normalizeDuplicatePolicy(String raw, SourceSpan span) {
+        return switch (raw) {
+            case "returnRecorded", "RETURN_RECORDED" -> "RETURN_RECORDED";
+            case "reject", "REJECT" -> "REJECT";
+            case "reissue", "REISSUE" -> "REISSUE";
+            default -> raw.toUpperCase(Locale.ROOT);
+        };
+    }
+
+    private static String normalizeTransportName(String raw) {
+        return switch (raw) {
+            case "interactionApi", "interaction-api" -> "interaction-api";
+            default -> raw;
+        };
+    }
+
+    private static String renderTypeRefName(TypeRef ref) {
+        return ref.protocolContribution() ? "<" + ref.name() + ">" : ref.name();
+    }
+
+    private Map<String, Object> lowerValueMap(Map<String, ValueExpr> map) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (var e : map.entrySet()) {
+            out.put(e.getKey(), lowerValue(e.getValue()));
+        }
+        return out;
+    }
+
+    private Object lowerValue(ValueExpr expr) {
+        return switch (expr) {
+            case StringVal s -> s.value();
+            case BoolVal b -> b.value();
+            case IntVal i -> (i.value() >= Integer.MIN_VALUE && i.value() <= Integer.MAX_VALUE)
+                ? (int) i.value()
+                : i.value();
+            case DecimalVal d -> new BigDecimal(d.raw());
+            case DurationVal dur -> dur.iso8601();
+            case IdentVal id -> id.value();
+            case ListVal l -> l.items().stream().map(this::lowerValue).toList();
+            case MapVal m -> lowerValueMap(m.entries());
+            case CallVal c -> {
+                Map<String, Object> map = new LinkedHashMap<>();
+                map.put("type", c.callee());
+                c.namedArgs().forEach((k, v) -> map.put(k, lowerValue(v)));
+                yield map;
+            }
+            case PipeVal p -> Map.of("left", lowerValue(p.left()), "right", lowerValue(p.right()));
+            case IncludeVal inc -> throw new TplDiagnosticException(inc.span(),
+                "Unresolved include(\"" + inc.relativePath() + "\")");
+        };
+    }
+}

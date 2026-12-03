@@ -49,6 +49,7 @@ public class PipelineYamlConfigLocator {
     }
 
     private static final List<String> EXACT_FILENAMES = List.of(
+        "pipeline.tpl",
         "pipeline.yaml",
         "pipeline.yml",
         "pipeline-config.yaml"
