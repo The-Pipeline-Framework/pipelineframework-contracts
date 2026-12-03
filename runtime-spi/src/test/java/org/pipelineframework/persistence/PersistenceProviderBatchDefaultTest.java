@@ -49,6 +49,9 @@ class PersistenceProviderBatchDefaultTest {
 
         @Override
         public Uni<String> persistOrUpdate(String entity) {
+            if ("boom".equals(entity)) {
+                return Uni.createFrom().failure(new IllegalStateException("upsert failure"));
+            }
             upserted.add(entity);
             return Uni.createFrom().item(entity + ":upserted");
         }
@@ -65,7 +68,7 @@ class PersistenceProviderBatchDefaultTest {
     }
 
     @Test
-    void defaultPersistBatchDelegatesInOrderAndHandlesEmptyAndNull() {
+    void defaultPersistBatchDelegatesInOrderAndPropagatesFailure() {
         RecordingProvider provider = new RecordingProvider();
 
         assertTrue(provider.persistBatch(List.of()).await().indefinitely().isEmpty());
@@ -74,6 +77,11 @@ class PersistenceProviderBatchDefaultTest {
         List<String> result = provider.persistBatch(List.of("a", "b", "c")).await().indefinitely();
         assertEquals(List.of("a", "b", "c"), result);
         assertEquals(List.of("a", "b", "c"), provider.persisted);
+
+        provider.persisted.clear();
+        assertThrows(IllegalStateException.class,
+            () -> provider.persistBatch(List.of("ok", "boom", "after")).await().indefinitely());
+        assertEquals(List.of("ok"), provider.persisted);
     }
 
     @Test
@@ -87,8 +95,9 @@ class PersistenceProviderBatchDefaultTest {
         assertEquals(List.of("x:upserted", "y:upserted"), result);
         assertEquals(List.of("x", "y"), provider.upserted);
 
+        provider.upserted.clear();
         assertThrows(IllegalStateException.class,
-            () -> provider.persistBatch(List.of("ok", "boom", "after")).await().indefinitely());
-        assertEquals(List.of("ok"), provider.persisted);
+            () -> provider.persistOrUpdateBatch(List.of("ok", "boom", "after")).await().indefinitely());
+        assertEquals(List.of("ok"), provider.upserted);
     }
 }
