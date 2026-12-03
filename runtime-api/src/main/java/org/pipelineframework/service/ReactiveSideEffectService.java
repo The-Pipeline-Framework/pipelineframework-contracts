@@ -36,6 +36,19 @@ public interface ReactiveSideEffectService<T> extends ReactiveService<T, T> {
     Uni<T> process(T input);
 
     /**
+     * Declares whether this side-effect service provides a specialised intra-execution stream path
+     * via {@link #process(Multi)} (for example, demand-driven micro-batching) that should be preferred
+     * over per-item unary invocation when the runtime executes over a {@link Multi} stream.
+     *
+     * <p>Defaults to {@code false} so existing side-effect plugins retain per-item execution semantics.</p>
+     *
+     * @return {@code true} when {@link #process(Multi)} should be invoked directly on stream inputs
+     */
+    default boolean supportsStreamExecution() {
+        return false;
+    }
+
+    /**
      * Process a stream of input objects and return the same stream after performing side effects on each item.
      * This is a default implementation that uses the single-item method.
      *

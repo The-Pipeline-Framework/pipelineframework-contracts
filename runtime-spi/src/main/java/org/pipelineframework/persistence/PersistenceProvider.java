@@ -16,6 +16,9 @@
 
 package org.pipelineframework.persistence;
 
+import java.util.List;
+
+import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 import org.pipelineframework.parallelism.ThreadSafety;
 
@@ -51,6 +54,64 @@ public interface PersistenceProvider<T> {
      */
     default Uni<T> persistOrUpdate(T entity) {
         return persist(entity);
+    }
+
+    /**
+     * Indicates whether this provider supports native multi-entity batch persistence inside a single
+     * transactional boundary via {@link #persistBatch(List)} and {@link #persistOrUpdateBatch(List)}.
+     *
+     * <p>Default implementation returns {@code false} so existing providers keep single-item execution
+     * until they explicitly opt into batch semantics.</p>
+     *
+     * @return {@code true} when native batch persistence is implemented, {@code false} otherwise
+     */
+    default boolean supportsBatch() {
+        return false;
+    }
+
+    /**
+     * Persist a batch of entities and return a Uni that completes with the persisted entities in input order.
+     *
+     * <p>Default implementation delegates sequentially to {@link #persist(Object)} for backwards
+     * compatibility with single-item providers.</p>
+     *
+     * @param entities non-null list of entities to persist
+     * @return a Uni emitting an unmodifiable list of persisted entities once all writes complete
+     */
+    default Uni<List<T>> persistBatch(List<T> entities) {
+        if (entities == null) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a null entity batch"));
+        }
+        if (entities.isEmpty()) {
+            return Uni.createFrom().item(List.of());
+        }
+        return Multi.createFrom().iterable(entities)
+            .onItem().transformToUniAndConcatenate(this::persist)
+            .collect().asList()
+            .onItem().transform(List::copyOf);
+    }
+
+    /**
+     * Persist or update a batch of entities and return a Uni that completes with the persisted or updated
+     * entities in input order.
+     *
+     * <p>Default implementation delegates sequentially to {@link #persistOrUpdate(Object)} for backwards
+     * compatibility with single-item providers.</p>
+     *
+     * @param entities non-null list of entities to persist or update
+     * @return a Uni emitting an unmodifiable list of persisted or updated entities once all writes complete
+     */
+    default Uni<List<T>> persistOrUpdateBatch(List<T> entities) {
+        if (entities == null) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist or update a null entity batch"));
+        }
+        if (entities.isEmpty()) {
+            return Uni.createFrom().item(List.of());
+        }
+        return Multi.createFrom().iterable(entities)
+            .onItem().transformToUniAndConcatenate(this::persistOrUpdate)
+            .collect().asList()
+            .onItem().transform(List::copyOf);
     }
 
     /**
