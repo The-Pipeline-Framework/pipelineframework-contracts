@@ -222,10 +222,21 @@ public final class TplAst {
         String name,
         List<UnionVariantDecl> variants,
         Optional<String> javaClass,
+        List<MappingAnnotation> mappings,
         SourceSpan span
     ) implements TypeDecl {
         public UnionDecl {
             variants = List.copyOf(variants);
+            mappings = mappings == null ? List.of() : List.copyOf(mappings);
+        }
+
+        public UnionDecl(
+            String name,
+            List<UnionVariantDecl> variants,
+            Optional<String> javaClass,
+            SourceSpan span
+        ) {
+            this(name, variants, javaClass, List.of(), span);
         }
     }
 

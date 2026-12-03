@@ -312,7 +312,14 @@ public final class TplV3Lowerer {
         emits.put("typeName", typeName);
         b.mapper().ifPresent(m -> emits.put("mapper", resolveJavaSymbol(m, b.span())));
         input.put("emits", emits);
-        b.options().forEach((k, v) -> input.put(k, lowerValue(v)));
+        for (var entry : b.options().entrySet()) {
+            String key = entry.getKey();
+            if ("from".equals(key) || "emits".equals(key) || "consumes".equals(key)) {
+                throw new TplDiagnosticException(entry.getValue().span(),
+                    "Input boundary option '" + key + "' cannot override structural field '" + key + "'");
+            }
+            input.put(key, lowerValue(entry.getValue()));
+        }
         return input;
     }
 
@@ -334,7 +341,19 @@ public final class TplV3Lowerer {
                         "Unsupported option '" + entry.getKey()
                             + "' on output checkpoint boundary (only 'idempotencyKeyFields' is supported)");
                 }
-                cp.put(entry.getKey(), lowerValue(entry.getValue()));
+                if (!(entry.getValue() instanceof ListVal lv)) {
+                    throw new TplDiagnosticException(entry.getValue().span(),
+                        "Option 'idempotencyKeyFields' on output checkpoint boundary must be a list of non-blank field names");
+                }
+                List<String> fields = new ArrayList<>(lv.items().size());
+                for (ValueExpr item : lv.items()) {
+                    if (!(item instanceof StringVal sv) || sv.value().isBlank()) {
+                        throw new TplDiagnosticException(item.span(),
+                            "Option 'idempotencyKeyFields' entries must be non-blank string literals");
+                    }
+                    fields.add(sv.value());
+                }
+                cp.put(entry.getKey(), List.copyOf(fields));
             }
             return Map.of("checkpoint", cp);
         }
@@ -350,7 +369,14 @@ public final class TplV3Lowerer {
         consumes.put("typeName", typeName);
         b.mapper().ifPresent(m -> consumes.put("mapper", resolveJavaSymbol(m, b.span())));
         output.put("consumes", consumes);
-        b.options().forEach((k, v) -> output.put(k, lowerValue(v)));
+        for (var entry : b.options().entrySet()) {
+            String key = entry.getKey();
+            if ("to".equals(key) || "consumes".equals(key) || "emits".equals(key)) {
+                throw new TplDiagnosticException(entry.getValue().span(),
+                    "Output boundary option '" + key + "' cannot override structural field '" + key + "'");
+            }
+            output.put(key, lowerValue(entry.getValue()));
+        }
         return output;
     }
 
@@ -423,6 +449,9 @@ public final class TplV3Lowerer {
                         }
                     }
                     entry.put("variants", variants);
+                    if (!u.mappings().isEmpty()) {
+                        entry.put("mappings", lowerMappings(u.mappings()));
+                    }
                 }
             }
             out.put(decl.name(), entry);
@@ -551,10 +580,12 @@ public final class TplV3Lowerer {
                 ? expectedExitType
                 : peekNextRequiredInput(stages.get(i + 1));
             if (stage instanceof StepStage step) {
+                boolean isTailRecurse = insideTerminalArm && isLast && step.verb() == StepVerb.RECURSE;
+                boolean terminalExit = insideTerminalArm && isLast;
                 state = lowerStepStage(
                     enclosingPipeline, step, state, pendingHint, stageExpectedOutput,
-                    insideTerminalArm && isLast && step.verb() == StepVerb.RECURSE ? deferredTailRecurses : stepsOut,
-                    seenStepNames);
+                    isTailRecurse ? deferredTailRecurses : stepsOut,
+                    seenStepNames, terminalExit);
                 pendingHint = Optional.empty();
             } else if (stage instanceof MatchStage match) {
                 state = lowerMatchStage(
@@ -589,7 +620,8 @@ public final class TplV3Lowerer {
         Optional<UnionAcceptHint> acceptHint,
         Optional<String> expectedOutput,
         List<Map<String, Object>> stepsOut,
-        Set<String> seenStepNames
+        Set<String> seenStepNames,
+        boolean terminalExit
     ) {
         String stepName = resolveStepName(step);
         if (!seenStepNames.add(stepName)) {
@@ -614,6 +646,15 @@ public final class TplV3Lowerer {
                         "Step '" + stepName + "' calls pipeline '" + rawRef + "' expecting input '"
                             + expectedCalleeIn + "', but incoming flow type is '" + actualIn + "'");
                 }
+            }
+        }
+        if (step.verb() == StepVerb.RECURSE) {
+            String expectedSelfIn = renderTypeRefName(enclosingPipeline.inputType());
+            String actualIn = inState.typeName();
+            if (!actualIn.equals(expectedSelfIn) && !isVariantOfUnion(actualIn, expectedSelfIn)) {
+                throw new TplDiagnosticException(step.span(),
+                    "Recursive step '" + stepName + "' in pipeline '" + enclosingPipeline.name()
+                        + "' expects input '" + expectedSelfIn + "', but incoming flow type is '" + actualIn + "'");
             }
         }
         String outputTypeName = resolveStepOutputType(enclosingPipeline, step, inState.typeName(), expectedOutput);
@@ -708,6 +749,9 @@ public final class TplV3Lowerer {
                 }
                 case TerminalModifier ignored -> map.put("terminal", true);
             }
+        }
+        if (terminalExit && !(step.verb() == StepVerb.RECURSE && typesByName.get(outputTypeName) instanceof UnionDecl)) {
+            map.put("terminal", true);
         }
 
         stepsOut.add(map);
@@ -1284,19 +1328,36 @@ public final class TplV3Lowerer {
     }
 
     private static int resolveOperationVersion(StepStage step) {
+        Optional<Integer> explicitOpVersion = positiveIntArg(step.namedArgs(), "operationVersion");
+        Optional<Integer> explicitVersion = positiveIntArg(step.namedArgs(), "version");
         if (step.operationVersion().isPresent()) {
             int version = step.operationVersion().orElseThrow();
             if (version < 1) {
                 throw new TplDiagnosticException(step.span(),
                     "Operation version must be a positive integer, got " + version);
             }
+            if (explicitOpVersion.isPresent() && explicitOpVersion.orElseThrow() != version) {
+                throw new TplDiagnosticException(step.namedArgs().get("operationVersion").span(),
+                    "Conflicting operation version: '@" + version + "' vs operationVersion = "
+                        + explicitOpVersion.orElseThrow());
+            }
+            if (explicitVersion.isPresent() && explicitVersion.orElseThrow() != version) {
+                throw new TplDiagnosticException(step.namedArgs().get("version").span(),
+                    "Conflicting operation version: '@" + version + "' vs version = "
+                        + explicitVersion.orElseThrow());
+            }
             return version;
         }
-        Optional<Integer> explicit = positiveIntArg(step.namedArgs(), "operationVersion");
-        if (explicit.isPresent()) {
-            return explicit.orElseThrow();
+        if (explicitOpVersion.isPresent() && explicitVersion.isPresent()
+            && !explicitOpVersion.orElseThrow().equals(explicitVersion.orElseThrow())) {
+            throw new TplDiagnosticException(step.namedArgs().get("version").span(),
+                "Conflicting operation version: operationVersion = " + explicitOpVersion.orElseThrow()
+                    + " vs version = " + explicitVersion.orElseThrow());
         }
-        return positiveIntArg(step.namedArgs(), "version").orElse(1);
+        if (explicitOpVersion.isPresent()) {
+            return explicitOpVersion.orElseThrow();
+        }
+        return explicitVersion.orElse(1);
     }
 
     private static Optional<Integer> positiveIntArg(Map<String, ValueExpr> args, String key) {
@@ -1357,9 +1418,12 @@ public final class TplV3Lowerer {
         return switch (expr) {
             case StringVal s -> s.value();
             case BoolVal b -> b.value();
-            case IntVal i -> (i.value() >= Integer.MIN_VALUE && i.value() <= Integer.MAX_VALUE)
-                ? (int) i.value()
-                : i.value();
+            case IntVal i -> {
+                if (i.value() >= Integer.MIN_VALUE && i.value() <= Integer.MAX_VALUE) {
+                    yield Integer.valueOf((int) i.value());
+                }
+                yield Long.valueOf(i.value());
+            }
             case DecimalVal d -> new BigDecimal(d.raw());
             case DurationVal dur -> dur.iso8601();
             case IdentVal id -> id.value();

@@ -211,13 +211,24 @@ class TplCodeRabbitRegressionTest {
             }
             """));
 
-        // #15 terminal(other) rejects mismatched binding while terminal(a) succeeds
-        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("term.tpl", """
+        // #15 terminal(other) rejects mismatched binding while terminal(x) succeeds
+        TplDiagnosticException termErr = assertThrows(TplDiagnosticException.class, () -> TplParser.parse("term.tpl", """
             record A { id: string }
             union U = a(A)
             pipeline main: U -> A {
               .match {
                 a(x) => terminal(other)
+              }
+            }
+            """));
+        assertTrue(termErr.getMessage().contains("other") && termErr.getMessage().contains("x"),
+            "Expected binding mismatch error, got: " + termErr.getMessage());
+        assertDoesNotThrow(() -> TplParser.parse("term-ok.tpl", """
+            record A { id: string }
+            union U = a(A)
+            pipeline main: U -> A {
+              .match {
+                a(x) => terminal(x)
               }
             }
             """));
@@ -455,5 +466,137 @@ class TplCodeRabbitRegressionTest {
             record A { id: string }
             pipeline main: A -> A { .map(f) -> A }
             """));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void round3CodeRabbitFixesCoverSniffingEscapesUnionMappingsBoundariesRecurseTerminalVersionsAndIntBoxing() {
+        PipelineYamlDocumentLoader loader = new PipelineYamlDocumentLoader();
+
+        // 1. load(stream, null) supplies synthetic source name "<stream>.tpl"
+        String simpleTpl = "pipeline main: string -> string { .map(echo) -> string }";
+        Map<String, Object> nullNameDoc = (Map<String, Object>) loader.load(
+            new ByteArrayInputStream(simpleTpl.getBytes(StandardCharsets.UTF_8)), null);
+        assertEquals(3, nullNameDoc.get("version"));
+
+        // 2. pipeline declaration split BEFORE the colon is recognized as TPL
+        String splitBeforeColon = "pipeline main\n  : string -> string {\n  .map(echo) -> string\n}\n";
+        Map<String, Object> splitBeforeColonDoc = (Map<String, Object>) loader.load(
+            new ByteArrayInputStream(splitBeforeColon.getBytes(StandardCharsets.UTF_8)));
+        assertEquals(3, splitBeforeColonDoc.get("version"));
+
+        // 3. YAML arrow value without '{' stays YAML
+        String yamlArrow = "pipeline foo: bar -> baz\nsteps: []\n";
+        Map<String, Object> yamlArrowDoc = (Map<String, Object>) loader.load(
+            new ByteArrayInputStream(yamlArrow.getBytes(StandardCharsets.UTF_8)));
+        assertEquals("bar -> baz", yamlArrowDoc.get("pipeline foo"));
+
+        // 4. Plain YAML key containing an apostrophe stays YAML
+        String yamlApostrophe = "source Bob's: x\n";
+        Map<String, Object> yamlApostropheDoc = (Map<String, Object>) loader.load(
+            new ByteArrayInputStream(yamlApostrophe.getBytes(StandardCharsets.UTF_8)));
+        assertEquals("x", yamlApostropheDoc.get("source Bob's"));
+
+        // 5. Escape backslash followed by physical LF reports valid 1-based column at '\'
+        TplDiagnosticException lfEsc = assertThrows(TplDiagnosticException.class,
+            () -> TplParser.parse("lf-esc.tpl", "app \"hello\\\nworld\""));
+        assertEquals(1, lfEsc.span().startLine());
+        assertTrue(lfEsc.span().startColumn() >= 1, "Expected 1-based column, got: " + lfEsc.span());
+
+        // 6. Union @mapping(...) annotations are preserved through AST and lowering
+        var unionMapped = TplCompilerFrontend.compileString("union-map.tpl", """
+            record A { id: string }
+            union U = a(A) @mapping(rest, com.acme.UDto)
+            pipeline main: U -> U { .map(f) -> U }
+            """);
+        Map<String, Object> uType = (Map<String, Object>) ((Map<String, Object>) unionMapped.document().get("types")).get("U");
+        Map<String, Object> uMappings = (Map<String, Object>) uType.get("mappings");
+        assertNotNull(uMappings);
+        assertEquals("com.acme.UDto", ((Map<String, Object>) uMappings.get("rest")).get("type"));
+
+        // 7. Boundary options cannot override structural fields (from/emits/consumes or to/consumes/emits)
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("override-from.tpl", """
+            source inbox = object.s3 {}
+            source archive = object.s3 {}
+            record A { id: string }
+            pipeline main: A -> A {
+              from inbox { from: "archive" }
+              .map(f) -> A
+            }
+            """));
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("override-to.tpl", """
+            publish out = object.s3 {}
+            record A { id: string }
+            pipeline main: A -> A {
+              .map(f) -> A
+              to out { to: "other" }
+            }
+            """));
+
+        // 8. Checkpoint idempotencyKeyFields must be a list of non-blank strings
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("scalar-cp-keys.tpl", """
+            record A { id: string }
+            pipeline main: A -> A {
+              .map(f) -> A
+              to checkpoint("done") { idempotencyKeyFields: "id" }
+            }
+            """));
+
+        // 9. .recurse() validates incoming type against enclosing pipeline input contract
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("bad-recurse-in.tpl", """
+            record A { id: string }
+            record B { id: string }
+            pipeline main: A -> A {
+              .map(convert) -> B
+              .recurse()
+            }
+            """));
+
+        // 10. Terminal match arm emits terminal: true on final operation; ordinary arm stays non-terminal
+        var termRes = TplCompilerFrontend.compileString("term-arm.tpl", """
+            record A { id: string }
+            record B { id: string }
+            record Out { id: string }
+            union U = a(A) | b(B)
+            pipeline main: U -> Out {
+              .match {
+                a => terminal(.map(fastExit) -> Out as "Fast exit")
+                b => .map(normalPath) -> Out as "Normal path"
+              }
+            }
+            """);
+        List<Map<String, Object>> termSteps = (List<Map<String, Object>>) termRes.document().get("steps");
+        Map<String, Object> fastExit = termSteps.stream().filter(s -> "Fast exit".equals(s.get("name"))).findFirst().orElseThrow();
+        Map<String, Object> normalPath = termSteps.stream().filter(s -> "Normal path".equals(s.get("name"))).findFirst().orElseThrow();
+        assertEquals(Boolean.TRUE, fastExit.get("terminal"));
+        assertNull(normalPath.get("terminal"));
+
+        // 11. resolveOperationVersion validates named operationVersion/version even when @n is present
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("bad-op-ver.tpl", """
+            connector gh = github.api@1
+            record A { id: string }
+            pipeline main: A -> A {
+              .query(gh.get@1, operationVersion = "bad") -> A
+            }
+            """));
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("conflict-op-ver.tpl", """
+            connector gh = github.api@1
+            record A { id: string }
+            pipeline main: A -> A {
+              .query(gh.get@1, operationVersion = 2) -> A
+            }
+            """));
+
+        // 12. 32-bit int literals box as Integer while >32-bit box as Long
+        var intBox = TplCompilerFrontend.compileString("int-box.tpl", """
+            connector gh = github.api@1 { limit: 1, bigLimit: 2147483648 }
+            record A { id: string }
+            pipeline main: A -> A { .map(f) -> A }
+            """);
+        Map<String, Object> ghCfg = (Map<String, Object>) ((Map<String, Object>) ((Map<String, Object>) intBox.document().get("connectors")).get("gh")).get("config");
+        assertInstanceOf(Integer.class, ghCfg.get("limit"));
+        assertEquals(1, ghCfg.get("limit"));
+        assertInstanceOf(Long.class, ghCfg.get("bigLimit"));
+        assertEquals(2147483648L, ghCfg.get("bigLimit"));
     }
 }

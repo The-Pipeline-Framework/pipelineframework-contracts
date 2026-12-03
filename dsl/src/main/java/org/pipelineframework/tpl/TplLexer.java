@@ -335,6 +335,8 @@ public final class TplLexer {
                     "Unterminated string literal (use \"\"\"...\"\"\" for multiline strings)");
             }
             if (c == '\\') {
+                int escLine = line;
+                int escCol = col;
                 advance();
                 if (pos >= length) {
                     throw new TplDiagnosticException(
@@ -349,11 +351,9 @@ public final class TplLexer {
                     case 'r' -> sb.append('\r');
                     case 't' -> sb.append('\t');
                     case 'u' -> {
-                        int escLine = line;
-                        int escCol = col - 2;
                         if (pos + 4 > length) {
                             throw new TplDiagnosticException(
-                                SourceSpan.point(resource, escLine, Math.max(1, escCol)),
+                                SourceSpan.point(resource, escLine, escCol),
                                 "Invalid unicode escape in string literal");
                         }
                         String hex = source.substring(pos, pos + 4);
@@ -361,7 +361,7 @@ public final class TplLexer {
                             char hc = hex.charAt(k);
                             if (!isAsciiHexDigit(hc)) {
                                 throw new TplDiagnosticException(
-                                    SourceSpan.point(resource, escLine, Math.max(1, escCol)),
+                                    SourceSpan.point(resource, escLine, escCol),
                                     "Invalid unicode escape '\\u" + hex + "' (expected four ASCII hex digits)");
                             }
                             advance();
@@ -369,7 +369,7 @@ public final class TplLexer {
                         sb.append((char) Integer.parseInt(hex, 16));
                     }
                     default -> throw new TplDiagnosticException(
-                        SourceSpan.point(resource, line, col - 1),
+                        SourceSpan.point(resource, escLine, escCol),
                         "Unsupported escape sequence '\\" + esc + "'");
                 }
             } else {

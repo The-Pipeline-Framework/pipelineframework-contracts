@@ -367,7 +367,10 @@ public final class TplParser {
         Optional<String> javaClass = resolveJavaClassClause(javaPackage, name);
         List<MappingAnnotation> annotations = parseTypeAnnotations(javaClass);
         javaClass = extractJavaAnnotationOverride(javaClass, annotations);
-        return new UnionDecl(name, variants, javaClass, start.span().through(previous().span()));
+        List<MappingAnnotation> pureMappings = annotations.stream()
+            .filter(a -> !"@java".equals(a.surface()))
+            .toList();
+        return new UnionDecl(name, variants, javaClass, pureMappings, start.span().through(previous().span()));
     }
 
     private UnionVariantDecl parseUnionVariant() {
