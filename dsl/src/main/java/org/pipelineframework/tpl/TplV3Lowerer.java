@@ -287,7 +287,18 @@ public final class TplV3Lowerer {
 
     private Map<String, Object> lowerInputBoundary(PipelineBoundary b, TypeRef rootInput) {
         if ("subscription".equals(b.kind())) {
-            return Map.of("subscription", Map.of("publication", b.target()));
+            if (b.javaType().isPresent()) {
+                throw new TplDiagnosticException(b.span(),
+                    "Input subscription boundary does not support 'as <JavaType>'");
+            }
+            if (!b.options().isEmpty()) {
+                throw new TplDiagnosticException(b.span(),
+                    "Input subscription boundary does not support extra options: " + b.options().keySet());
+            }
+            Map<String, Object> sub = new LinkedHashMap<>();
+            sub.put("publication", b.target());
+            b.mapper().ifPresent(m -> sub.put("mapper", resolveJavaSymbol(m, b.span())));
+            return Map.of("subscription", sub);
         }
         Map<String, Object> input = new LinkedHashMap<>();
         input.put("from", b.target());
@@ -307,7 +318,25 @@ public final class TplV3Lowerer {
 
     private Map<String, Object> lowerOutputBoundary(PipelineBoundary b, TypeRef rootOutput) {
         if ("checkpoint".equals(b.kind())) {
-            return Map.of("checkpoint", Map.of("publication", b.target()));
+            if (b.mapper().isPresent()) {
+                throw new TplDiagnosticException(b.span(),
+                    "Output checkpoint boundary does not support 'via <Mapper>'");
+            }
+            if (b.javaType().isPresent()) {
+                throw new TplDiagnosticException(b.span(),
+                    "Output checkpoint boundary does not support 'as <JavaType>'");
+            }
+            Map<String, Object> cp = new LinkedHashMap<>();
+            cp.put("publication", b.target());
+            for (var entry : b.options().entrySet()) {
+                if (!"idempotencyKeyFields".equals(entry.getKey())) {
+                    throw new TplDiagnosticException(entry.getValue().span(),
+                        "Unsupported option '" + entry.getKey()
+                            + "' on output checkpoint boundary (only 'idempotencyKeyFields' is supported)");
+                }
+                cp.put(entry.getKey(), lowerValue(entry.getValue()));
+            }
+            return Map.of("checkpoint", cp);
         }
         Map<String, Object> output = new LinkedHashMap<>();
         output.put("to", b.target());
@@ -349,6 +378,11 @@ public final class TplV3Lowerer {
                 } else {
                     reqs.put(entry.getKey(), val);
                 }
+            }
+            if (out.containsKey(b.qualifiedId())) {
+                throw new TplDiagnosticException(b.span(),
+                    "Duplicate block bindings for '" + b.qualifiedId()
+                        + "'; each block qualified ID may only be bound once");
             }
             out.put(b.qualifiedId(), reqs);
         }

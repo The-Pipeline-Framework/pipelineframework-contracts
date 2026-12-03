@@ -378,4 +378,82 @@ class TplCodeRabbitRegressionTest {
             }
             """));
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void round2CodeRabbitFixesCoverSplitPipelineHeadersDurationRangeMatchDepthBoundariesAndDuplicateBlockBindings() {
+        // Split multiline pipeline header loads as TPL from anonymous stream & reader
+        String splitTpl = """
+            pipeline main:
+              string -> string {
+              .map(echo) -> string
+            }
+            """;
+        PipelineYamlDocumentLoader loader = new PipelineYamlDocumentLoader();
+        Object fromStream = loader.load(new ByteArrayInputStream(splitTpl.getBytes(StandardCharsets.UTF_8)));
+        Object fromReader = loader.load(new StringReader(splitTpl));
+        assertEquals(3, ((Map<?, ?>) fromStream).get("version"));
+        assertEquals(3, ((Map<?, ?>) fromReader).get("version"));
+
+        // Non-TPL YAML starting with 'pipeline foo: bar' still loads as YAML
+        String yamlPipe = """
+            pipeline foo: bar
+            basePackage: com.example
+            steps: []
+            """;
+        Object yamlResult = loader.load(new StringReader(yamlPipe));
+        assertEquals("bar", ((Map<?, ?>) yamlResult).get("pipeline foo"));
+
+        // Durations exceeding java.time.Duration range rejected at lex time with span
+        SourceSpan span = SourceSpan.point("dur.tpl", 1, 1);
+        assertEquals("PT1H30M", TplLexer.parseDurationToIso("1h30m", span));
+        assertThrows(TplDiagnosticException.class, () -> TplLexer.parseDurationToIso("99999999999999999d", span));
+        assertThrows(TplDiagnosticException.class, () -> TplLexer.parseDurationToIso("9223372036854775807h", span));
+
+        // Deeply nested .match rejected with TplDiagnosticException (not StackOverflowError)
+        String deepMatch = "pipeline main: U -> A {\n"
+            + ".match { a => ".repeat(200) + ".map(f) -> A" + " }".repeat(200) + "\n}";
+        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("deep-match.tpl", deepMatch));
+
+        // Subscription emits mapper and rejects unsupported as/options; checkpoint emits idempotencyKeyFields and rejects via/as/unknown options
+        var subAndCp = TplCompilerFrontend.compileString("boundaries.tpl", """
+            record A { id: string }
+            pipeline main: A -> A {
+              from subscription("orders") via com.acme.OrderMapper
+              .map(f) -> A
+              to checkpoint("done") { idempotencyKeyFields: ["id"] }
+            }
+            """);
+        Map<String, Object> inMap = (Map<String, Object>) subAndCp.document().get("input");
+        Map<String, Object> subMap = (Map<String, Object>) inMap.get("subscription");
+        assertEquals("orders", subMap.get("publication"));
+        assertEquals("com.acme.OrderMapper", subMap.get("mapper"));
+        Map<String, Object> outMap = (Map<String, Object>) subAndCp.document().get("output");
+        Map<String, Object> cpMap = (Map<String, Object>) outMap.get("checkpoint");
+        assertEquals("done", cpMap.get("publication"));
+        assertEquals(List.of("id"), cpMap.get("idempotencyKeyFields"));
+
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("bad-sub.tpl", """
+            record A { id: string }
+            pipeline main: A -> A {
+              from subscription("orders") { extra: 1 }
+              .map(f) -> A
+            }
+            """));
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("bad-cp.tpl", """
+            record A { id: string }
+            pipeline main: A -> A {
+              .map(f) -> A
+              to checkpoint("done") via com.acme.M
+            }
+            """));
+
+        // Duplicate bindings for the same block qualified ID rejected
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("dup-block-bind.tpl", """
+            use block github/observe as a bind { x = 1 }
+            use block github/observe as b bind { x = 2 }
+            record A { id: string }
+            pipeline main: A -> A { .map(f) -> A }
+            """));
+    }
 }

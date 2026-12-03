@@ -33,11 +33,13 @@ import org.pipelineframework.tpl.TplToken.Kind;
 public final class TplParser {
 
     private static final int MAX_VALUE_DEPTH = 128;
+    private static final int MAX_MATCH_DEPTH = 128;
 
     private final String resource;
     private final List<TplToken> tokens;
     private int pos;
     private int valueDepth;
+    private int matchDepth;
 
     private TplParser(String resource, List<TplToken> tokens) {
         this.resource = Objects.requireNonNull(resource, "resource must not be null");
@@ -824,31 +826,40 @@ public final class TplParser {
     }
 
     private MatchStage parseMatchStage(SourceSpan startSpan) {
-        Optional<String> explicitTargetUnion = Optional.empty();
-        if (at(Kind.ARROW)) {
-            advance();
-            explicitTargetUnion = Optional.of(parseDottedIdent());
+        if (matchDepth >= MAX_MATCH_DEPTH) {
+            throw new TplDiagnosticException(startSpan,
+                "Nested .match exceeds maximum supported depth (" + MAX_MATCH_DEPTH + ")");
         }
-        expect(Kind.LBRACE, "'{'");
-        List<MatchArm> arms = new ArrayList<>();
-        while (!at(Kind.RBRACE) && !at(Kind.EOF)) {
-            arms.add(parseMatchArm());
-            if (at(Kind.COMMA) || at(Kind.SEMICOLON)) {
+        matchDepth++;
+        try {
+            Optional<String> explicitTargetUnion = Optional.empty();
+            if (at(Kind.ARROW)) {
                 advance();
+                explicitTargetUnion = Optional.of(parseDottedIdent());
             }
-        }
-        TplToken close = expect(Kind.RBRACE, "'}'");
-        if (at(Kind.ARROW)) {
-            if (explicitTargetUnion.isPresent()) {
-                throw error(current(), "Duplicate target union annotation on .match");
+            expect(Kind.LBRACE, "'{'");
+            List<MatchArm> arms = new ArrayList<>();
+            while (!at(Kind.RBRACE) && !at(Kind.EOF)) {
+                arms.add(parseMatchArm());
+                if (at(Kind.COMMA) || at(Kind.SEMICOLON)) {
+                    advance();
+                }
             }
-            advance();
-            explicitTargetUnion = Optional.of(parseDottedIdent());
+            TplToken close = expect(Kind.RBRACE, "'}'");
+            if (at(Kind.ARROW)) {
+                if (explicitTargetUnion.isPresent()) {
+                    throw error(current(), "Duplicate target union annotation on .match");
+                }
+                advance();
+                explicitTargetUnion = Optional.of(parseDottedIdent());
+            }
+            if (arms.isEmpty()) {
+                throw new TplDiagnosticException(startSpan.through(close.span()), ".match block must declare at least one arm");
+            }
+            return new MatchStage(explicitTargetUnion, arms, startSpan.through(previous().span()));
+        } finally {
+            matchDepth--;
         }
-        if (arms.isEmpty()) {
-            throw new TplDiagnosticException(startSpan.through(close.span()), ".match block must declare at least one arm");
-        }
-        return new MatchStage(explicitTargetUnion, arms, startSpan.through(previous().span()));
     }
 
     private MatchArm parseMatchArm() {

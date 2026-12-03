@@ -310,7 +310,14 @@ public final class TplLexer {
                 iso.append(seconds).append('S');
             }
         }
-        return iso.toString();
+        String result = iso.toString();
+        try {
+            java.time.Duration.parse(result);
+        } catch (java.time.format.DateTimeParseException e) {
+            throw new TplDiagnosticException(
+                span, "Duration literal '" + raw + "' exceeds java.time.Duration range", e);
+        }
+        return result;
     }
 
     private TplToken lexString(int startLine, int startCol) {

@@ -58,8 +58,8 @@ public final class PipelineYamlDocumentLoader {
         }
     }
 
-    private static final Pattern TPL_PIPELINE_HEADER = Pattern.compile(
-        "^pipeline\\s+[A-Za-z_][A-Za-z0-9_-]*\\s*:.*->");
+    private static final Pattern TPL_PIPELINE_PREFIX = Pattern.compile(
+        "^pipeline\\s+[A-Za-z_][A-Za-z0-9_-]*\\s*:");
     private static final Pattern TPL_USE_BLOCK_HEADER = Pattern.compile(
         "^use\\s+block\\s+\\S+");
     private static final Pattern TPL_OTHER_HEADER = Pattern.compile(
@@ -152,14 +152,91 @@ public final class PipelineYamlDocumentLoader {
         }
         int lineEnd = source.indexOf('\n', i);
         String firstLine = (lineEnd < 0 ? source.substring(i) : source.substring(i, lineEnd)).trim();
-        if (TPL_PIPELINE_HEADER.matcher(firstLine).find()) {
-            return true;
+        var pipeMatcher = TPL_PIPELINE_PREFIX.matcher(firstLine);
+        if (pipeMatcher.find()) {
+            int colonInSource = source.indexOf(':', i);
+            if (colonInSource >= 0 && hasPipelineTypeArrow(source, colonInSource + 1)) {
+                return true;
+            }
+            return false;
         }
         if (isYamlMappingEntry(firstLine)) {
             return false;
         }
         return TPL_USE_BLOCK_HEADER.matcher(firstLine).find()
             || TPL_OTHER_HEADER.matcher(firstLine).find();
+    }
+
+    private static boolean hasPipelineTypeArrow(String source, int startIdx) {
+        int i = skipWhitespaceAndTplComments(source, startIdx);
+        int n = source.length();
+        if (i >= n) {
+            return false;
+        }
+        // Parse one TPL TypeRef (<ns.Type>, list<T>, or Ident with optional '?')
+        if (source.charAt(i) == '<') {
+            int close = source.indexOf('>', i + 1);
+            if (close < 0) {
+                return false;
+            }
+            i = close + 1;
+        } else {
+            int identStart = i;
+            while (i < n && (Character.isLetterOrDigit(source.charAt(i)) || source.charAt(i) == '_')) {
+                i++;
+            }
+            if (i == identStart) {
+                return false;
+            }
+            if ("list".equals(source.substring(identStart, i)) && i < n && source.charAt(i) == '<') {
+                int close = source.indexOf('>', i + 1);
+                if (close < 0) {
+                    return false;
+                }
+                i = close + 1;
+                if (i < n && source.charAt(i) == '[') {
+                    int closeBracket = source.indexOf(']', i + 1);
+                    if (closeBracket < 0) {
+                        return false;
+                    }
+                    i = closeBracket + 1;
+                }
+            }
+        }
+        if (i < n && source.charAt(i) == '?') {
+            i++;
+        }
+        i = skipWhitespaceAndTplComments(source, i);
+        return i + 1 < n && source.charAt(i) == '-' && source.charAt(i + 1) == '>';
+    }
+
+    private static int skipWhitespaceAndTplComments(String source, int i) {
+        int n = source.length();
+        while (i < n) {
+            char c = source.charAt(i);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                i++;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && source.charAt(i + 1) == '/') {
+                int nl = source.indexOf('\n', i + 2);
+                if (nl < 0) {
+                    return n;
+                }
+                i = nl + 1;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && source.charAt(i + 1) == '*') {
+                int end = source.indexOf("*/", i + 2);
+                if (end < 0) {
+                    return n;
+                }
+                i = end + 2;
+                continue;
+            }
+            break;
+        }
+        return i;
     }
 
     private static boolean isYamlMappingEntry(String line) {
