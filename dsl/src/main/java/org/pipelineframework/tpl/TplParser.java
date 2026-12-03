@@ -16,6 +16,7 @@
 
 package org.pipelineframework.tpl;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -606,6 +607,18 @@ public final class TplParser {
         if (verbTok.isWord("match")) {
             return parseMatchStage(dot.span());
         }
+        if (verbTok.isWord("project")) {
+            return parseProjectStage(dot.span());
+        }
+        if (verbTok.isWord("route")) {
+            return parseRouteStage(dot.span());
+        }
+        if (verbTok.isWord("guard")) {
+            return parseGuardStage(dot.span());
+        }
+        if (verbTok.isWord("par")) {
+            return parseParallelStage(dot.span());
+        }
         StepVerb verb = parseStepVerb(verbTok);
         expect(Kind.LPAREN, "'('");
 
@@ -926,10 +939,504 @@ public final class TplParser {
         ValueExpr left = parsePrimaryValue();
         if (at(Kind.PIPE_GT)) {
             advance();
-            ValueExpr right = parsePrimaryValue();
+            ValueExpr right = at(Kind.LPAREN) ? parseInlineProjectorVal() : parsePrimaryValue();
             return new PipeVal(left, right, left.span().through(right.span()));
         }
         return left;
+    }
+
+    private InlineProjectorVal parseInlineProjectorVal() {
+        TplToken open = expect(Kind.LPAREN, "'('");
+        String pendingParam = expect(Kind.IDENT, "pending operation output parameter name").text();
+        expect(Kind.COMMA, "','");
+        String answerParam = expect(Kind.IDENT, "completion payload parameter name").text();
+        expect(Kind.RPAREN, "')'");
+        expect(Kind.FAT_ARROW, "'=>'");
+        ExprAst body = parsePureExpr();
+        return new InlineProjectorVal(pendingParam, answerParam, body, open.span().through(body.span()));
+    }
+
+    private ProjectStage parseProjectStage(SourceSpan startSpan) {
+        String inputParam = "it";
+        Optional<String> explicitOutputType = Optional.empty();
+        if (at(Kind.LPAREN)) {
+            advance();
+            inputParam = expect(Kind.IDENT, "projection input parameter name").text();
+            expect(Kind.RPAREN, "')'");
+            if (at(Kind.FAT_ARROW)) {
+                advance();
+            }
+        }
+        if (at(Kind.ARROW)) {
+            advance();
+            explicitOutputType = Optional.of(expect(Kind.IDENT, "target record type").text());
+        } else if (at(Kind.IDENT) && peekAt(1).kind() == Kind.LBRACE) {
+            explicitOutputType = Optional.of(advance().text());
+        }
+        Map<String, ExprAst> fields = parseRecordFieldExprBlock();
+        StageTail tail = parseStageTail();
+        return new ProjectStage(
+            inputParam, explicitOutputType, fields, tail.explicitName(), tail.modifiers(),
+            startSpan.through(previous().span()));
+    }
+
+    private RouteStage parseRouteStage(SourceSpan startSpan) {
+        String inputParam = "it";
+        Optional<String> explicitOutputType = Optional.empty();
+        if (at(Kind.LPAREN)) {
+            advance();
+            inputParam = expect(Kind.IDENT, "route input parameter name").text();
+            expect(Kind.RPAREN, "')'");
+            if (at(Kind.FAT_ARROW)) {
+                advance();
+            }
+        }
+        if (at(Kind.ARROW)) {
+            advance();
+            explicitOutputType = Optional.of(expect(Kind.IDENT, "target union or record type").text());
+        }
+        expect(Kind.LBRACE, "'{'");
+        List<RouteBranch> branches = new ArrayList<>();
+        ExprAst otherwise = null;
+        while (!at(Kind.RBRACE) && !at(Kind.EOF)) {
+            if (current().isWord("when")) {
+                TplToken whenTok = advance();
+                ExprAst condition = parsePureExpr();
+                expect(Kind.FAT_ARROW, "'=>'");
+                ExprAst result = parseRouteArmResult();
+                branches.add(new RouteBranch(condition, result, whenTok.span().through(result.span())));
+            } else if (current().isWord("otherwise")) {
+                TplToken otherTok = advance();
+                if (otherwise != null) {
+                    throw error(otherTok, "Duplicate 'otherwise' branch in .route");
+                }
+                expect(Kind.FAT_ARROW, "'=>'");
+                otherwise = parseRouteArmResult();
+            } else {
+                throw error(current(), "Expected 'when' or 'otherwise' inside .route block, got '" + current().text() + "'");
+            }
+            if (at(Kind.COMMA) || at(Kind.SEMICOLON)) {
+                advance();
+            }
+        }
+        TplToken close = expect(Kind.RBRACE, "'}'");
+        if (branches.isEmpty()) {
+            throw new TplDiagnosticException(startSpan.through(close.span()),
+                ".route block must declare at least one 'when' branch");
+        }
+        if (otherwise == null) {
+            throw new TplDiagnosticException(startSpan.through(close.span()),
+                ".route block must declare a total 'otherwise => ...' fallback branch");
+        }
+        StageTail tail = parseStageTail();
+        return new RouteStage(
+            inputParam, explicitOutputType, branches, otherwise, tail.explicitName(), tail.modifiers(),
+            startSpan.through(previous().span()));
+    }
+
+    private GuardStage parseGuardStage(SourceSpan startSpan) {
+        expect(Kind.LPAREN, "'('");
+        String inputParam = "it";
+        if (at(Kind.IDENT) && peekAt(1).kind() == Kind.FAT_ARROW) {
+            inputParam = advance().text();
+            advance(); // '=>'
+        }
+        ExprAst predicate = parsePureExpr();
+        expect(Kind.COMMA, "',' before guard rejection specification");
+        String rejectCode = null;
+        ExprAst rejectReason = null;
+        if (current().isWord("reject")) {
+            advance();
+            if (at(Kind.EQUALS) || at(Kind.COLON)) {
+                advance();
+            } else {
+                throw error(current(), "Expected '=' or ':' after 'reject'");
+            }
+            expect(Kind.LBRACE, "'{'");
+            while (!at(Kind.RBRACE) && !at(Kind.EOF)) {
+                String key = expect(Kind.IDENT, "reject field ('code' or 'reason')").text();
+                if (at(Kind.EQUALS) || at(Kind.COLON)) {
+                    advance();
+                } else {
+                    throw error(current(), "Expected '=' or ':' after '" + key + "'");
+                }
+                if ("code".equals(key)) {
+                    rejectCode = expect(Kind.STRING, "reject code string").text();
+                } else if ("reason".equals(key)) {
+                    rejectReason = parsePureExpr();
+                } else {
+                    throw error(previous(), "Unknown guard reject property '" + key + "' (expected 'code' or 'reason')");
+                }
+                if (at(Kind.COMMA) || at(Kind.SEMICOLON)) {
+                    advance();
+                }
+            }
+            expect(Kind.RBRACE, "'}'");
+        } else {
+            while (!at(Kind.RPAREN) && !at(Kind.EOF)) {
+                String key = expect(Kind.IDENT, "guard argument ('code' or 'reason')").text();
+                if (at(Kind.EQUALS) || at(Kind.COLON)) {
+                    advance();
+                } else {
+                    throw error(current(), "Expected '=' or ':' after '" + key + "'");
+                }
+                if ("code".equals(key)) {
+                    rejectCode = expect(Kind.STRING, "reject code string").text();
+                } else if ("reason".equals(key)) {
+                    rejectReason = parsePureExpr();
+                } else {
+                    throw error(previous(), "Unknown guard argument '" + key + "' (expected 'reject', 'code', or 'reason')");
+                }
+                if (at(Kind.COMMA)) {
+                    advance();
+                } else {
+                    break;
+                }
+            }
+        }
+        TplToken close = expect(Kind.RPAREN, "')'");
+        if (rejectCode == null || rejectCode.isBlank()) {
+            throw new TplDiagnosticException(startSpan.through(close.span()),
+                ".guard requires a non-blank reject code string");
+        }
+        if (rejectReason == null) {
+            throw new TplDiagnosticException(startSpan.through(close.span()),
+                ".guard requires a reject reason expression");
+        }
+        StageTail tail = parseStageTail();
+        return new GuardStage(
+            inputParam, predicate, rejectCode, rejectReason, tail.explicitName(), tail.modifiers(),
+            startSpan.through(previous().span()));
+    }
+
+    private ParallelStage parseParallelStage(SourceSpan startSpan) {
+        Optional<String> explicitOutputType = Optional.empty();
+        if (at(Kind.ARROW)) {
+            advance();
+            explicitOutputType = Optional.of(expect(Kind.IDENT, "join record type").text());
+        }
+        expect(Kind.LBRACE, "'{'");
+        List<ParallelArm> arms = new ArrayList<>();
+        while (!at(Kind.RBRACE) && !at(Kind.EOF)) {
+            TplToken armNameTok = expect(Kind.IDENT, "parallel arm name");
+            if (at(Kind.EQUALS) || at(Kind.COLON)) {
+                advance();
+            } else {
+                throw error(current(), "Expected '=' or ':' after parallel arm name '" + armNameTok.text() + "'");
+            }
+            FlowChain armFlow = parseFlowChain();
+            if (armFlow.stages().isEmpty()) {
+                throw error(current(), "Parallel arm '" + armNameTok.text() + "' must declare at least one chained stage");
+            }
+            arms.add(new ParallelArm(armNameTok.text(), armFlow, armNameTok.span().through(armFlow.span())));
+            if (at(Kind.COMMA) || at(Kind.SEMICOLON)) {
+                advance();
+            }
+        }
+        TplToken close = expect(Kind.RBRACE, "'}'");
+        if (at(Kind.ARROW)) {
+            if (explicitOutputType.isPresent()) {
+                throw error(current(), "Duplicate join target record type on .par");
+            }
+            advance();
+            explicitOutputType = Optional.of(expect(Kind.IDENT, "join record type").text());
+        }
+        StageTail tail = parseStageTail();
+        return new ParallelStage(
+            explicitOutputType, arms, tail.explicitName(), tail.modifiers(),
+            startSpan.through(previous().span()));
+    }
+
+    private record StageTail(Optional<String> explicitName, List<StepModifier> modifiers) {
+    }
+
+    private StageTail parseStageTail() {
+        List<StepModifier> modifiers = new ArrayList<>();
+        Optional<String> explicitName = Optional.empty();
+        while (true) {
+            if (current().isWord("as")) {
+                advance();
+                TplToken nameStr = expect(Kind.STRING, "step display name string");
+                if (explicitName.isPresent()) {
+                    throw error(nameStr, "Duplicate 'as' step name on stage");
+                }
+                explicitName = Optional.of(nameStr.text());
+            } else if (at(Kind.DOT) && isModifierAhead()) {
+                modifiers.add(parseStepModifier());
+            } else {
+                break;
+            }
+        }
+        return new StageTail(explicitName, modifiers);
+    }
+
+    private ExprAst parseRouteArmResult() {
+        TplToken tok = current();
+        if (at(Kind.IDENT) && Character.isLowerCase(tok.text().charAt(0))) {
+            if (peekAt(1).kind() == Kind.LBRACE) {
+                advance();
+                Map<String, ExprAst> fields = parseRecordFieldExprBlock();
+                SourceSpan span = tok.span().through(previous().span());
+                return new VariantExpr(tok.text(), new RecordExpr(Optional.empty(), fields, span), span);
+            }
+            if (peekAt(1).kind() == Kind.LPAREN) {
+                // Distinguish known pure builtins (e.g. concat(...)) from variant(payload)
+                String name = tok.text();
+                boolean isKnownFunc = org.pipelineframework.config.expression.PureExpr.Builtin.fromSymbol(name).isPresent()
+                    || "present".equals(name) || "absent".equals(name) || "isNull".equals(name) || "round".equals(name);
+                if (!isKnownFunc) {
+                    advance();
+                    advance(); // '('
+                    ExprAst payload = parsePureExpr();
+                    TplToken close = expect(Kind.RPAREN, "')'");
+                    return new VariantExpr(name, payload, tok.span().through(close.span()));
+                }
+            }
+        }
+        return parsePureExpr();
+    }
+
+    private Map<String, ExprAst> parseRecordFieldExprBlock() {
+        expect(Kind.LBRACE, "'{'");
+        Map<String, ExprAst> fields = new LinkedHashMap<>();
+        while (!at(Kind.RBRACE) && !at(Kind.EOF)) {
+            TplToken fieldTok = expect(Kind.IDENT, "field name");
+            if (at(Kind.EQUALS) || at(Kind.COLON)) {
+                advance();
+            } else {
+                throw error(current(), "Expected '=' or ':' after field '" + fieldTok.text() + "'");
+            }
+            ExprAst expr = parsePureExpr();
+            if (fields.putIfAbsent(fieldTok.text(), expr) != null) {
+                throw error(fieldTok, "Duplicate field '" + fieldTok.text() + "' in record projection");
+            }
+            if (at(Kind.COMMA) || at(Kind.SEMICOLON)) {
+                advance();
+            }
+        }
+        expect(Kind.RBRACE, "'}'");
+        return fields;
+    }
+
+    // ---- Pure inline expression Pratt/precedence parser (ADR-0097) ----
+
+    private ExprAst parsePureExpr() {
+        return parseOrExpr();
+    }
+
+    private ExprAst parseOrExpr() {
+        ExprAst left = parseAndExpr();
+        while (at(Kind.OROR)) {
+            advance();
+            ExprAst right = parseAndExpr();
+            left = new BinaryExpr("||", left, right, left.span().through(right.span()));
+        }
+        return left;
+    }
+
+    private ExprAst parseAndExpr() {
+        ExprAst left = parseEqualityExpr();
+        while (at(Kind.ANDAND)) {
+            advance();
+            ExprAst right = parseEqualityExpr();
+            left = new BinaryExpr("&&", left, right, left.span().through(right.span()));
+        }
+        return left;
+    }
+
+    private ExprAst parseEqualityExpr() {
+        ExprAst left = parseComparisonExpr();
+        while (at(Kind.EQEQ) || at(Kind.BANGEQ)) {
+            String op = advance().text();
+            ExprAst right = parseComparisonExpr();
+            left = new BinaryExpr(op, left, right, left.span().through(right.span()));
+        }
+        return left;
+    }
+
+    private ExprAst parseComparisonExpr() {
+        ExprAst left = parseCoalesceExpr();
+        while (at(Kind.LT) || at(Kind.LTE) || at(Kind.GT) || at(Kind.GTE)) {
+            String op = advance().text();
+            ExprAst right = parseCoalesceExpr();
+            left = new BinaryExpr(op, left, right, left.span().through(right.span()));
+        }
+        return left;
+    }
+
+    private ExprAst parseCoalesceExpr() {
+        ExprAst left = parseAdditiveExpr();
+        if (at(Kind.QMARK_QMARK)) {
+            advance();
+            ExprAst right = parseCoalesceExpr(); // right-associative: a ?? b ?? c == a ?? (b ?? c)
+            return new CoalesceExpr(left, right, left.span().through(right.span()));
+        }
+        return left;
+    }
+
+    private ExprAst parseAdditiveExpr() {
+        ExprAst left = parseMultiplicativeExpr();
+        while (at(Kind.PLUS) || at(Kind.MINUS)) {
+            String op = advance().text();
+            ExprAst right = parseMultiplicativeExpr();
+            left = new BinaryExpr(op, left, right, left.span().through(right.span()));
+        }
+        return left;
+    }
+
+    private ExprAst parseMultiplicativeExpr() {
+        ExprAst left = parseUnaryExpr();
+        while (at(Kind.STAR) || at(Kind.SLASH)) {
+            String op = advance().text();
+            ExprAst right = parseUnaryExpr();
+            left = new BinaryExpr(op, left, right, left.span().through(right.span()));
+        }
+        return left;
+    }
+
+    private ExprAst parseUnaryExpr() {
+        if (at(Kind.BANG)) {
+            TplToken tok = advance();
+            ExprAst operand = parseUnaryExpr();
+            return new UnaryExpr("!", operand, tok.span().through(operand.span()));
+        }
+        if (at(Kind.MINUS)) {
+            TplToken tok = advance();
+            if (at(Kind.INT)) {
+                TplToken num = advance();
+                SourceSpan fullSpan = tok.span().through(num.span());
+                return new IntExpr(parseLongLiteral("-" + num.text(), fullSpan), fullSpan);
+            }
+            ExprAst operand = parseUnaryExpr();
+            return new UnaryExpr("-", operand, tok.span().through(operand.span()));
+        }
+        return parsePostfixExpr();
+    }
+
+    private ExprAst parsePostfixExpr() {
+        ExprAst expr = parsePrimaryExpr();
+        while (at(Kind.DOT) && current().immediatelyFollows(previous())
+            && peekAt(1).kind() == Kind.IDENT && peekAt(1).immediatelyFollows(current())) {
+            advance(); // '.'
+            TplToken field = advance();
+            expr = new FieldExpr(expr, field.text(), expr.span().through(field.span()));
+        }
+        return expr;
+    }
+
+    private ExprAst parsePrimaryExpr() {
+        TplToken tok = current();
+        if (at(Kind.LPAREN)) {
+            TplToken open = advance();
+            enterValueNesting(open);
+            try {
+                ExprAst inner = parsePureExpr();
+                expect(Kind.RPAREN, "')'");
+                return inner;
+            } finally {
+                valueDepth--;
+            }
+        }
+        if (at(Kind.STRING)) {
+            advance();
+            return new StringExpr(tok.text(), tok.span());
+        }
+        if (at(Kind.INT)) {
+            advance();
+            return new IntExpr(parseLongLiteral(tok.text(), tok.span()), tok.span());
+        }
+        if (at(Kind.DECIMAL)) {
+            advance();
+            return new DecimalExpr(new BigDecimal(tok.text()), tok.span());
+        }
+        if (tok.isWord("true") || tok.isWord("false")) {
+            advance();
+            return new BoolExpr(tok.isWord("true"), tok.span());
+        }
+        if (tok.isWord("null")) {
+            advance();
+            return new NullExpr(tok.span());
+        }
+        if (tok.isWord("absent")) {
+            advance();
+            return new AbsentExpr(tok.span());
+        }
+        if (tok.isWord("when") && peekAt(1).kind() == Kind.LBRACE) {
+            return parseWhenExprAst();
+        }
+        if (at(Kind.LBRACE)) {
+            Map<String, ExprAst> fields = parseRecordFieldExprBlock();
+            return new RecordExpr(Optional.empty(), fields, tok.span().through(previous().span()));
+        }
+        if (at(Kind.IDENT)) {
+            advance();
+            if (at(Kind.LBRACE)) {
+                Map<String, ExprAst> fields = parseRecordFieldExprBlock();
+                SourceSpan span = tok.span().through(previous().span());
+                if (Character.isLowerCase(tok.text().charAt(0))) {
+                    return new VariantExpr(tok.text(), new RecordExpr(Optional.empty(), fields, span), span);
+                }
+                return new RecordExpr(Optional.of(tok.text()), fields, span);
+            }
+            if (at(Kind.LPAREN)) {
+                advance();
+                List<ExprAst> args = new ArrayList<>();
+                while (!at(Kind.RPAREN) && !at(Kind.EOF)) {
+                    args.add(parsePureExpr());
+                    if (at(Kind.COMMA)) {
+                        advance();
+                    } else {
+                        break;
+                    }
+                }
+                TplToken close = expect(Kind.RPAREN, "')'");
+                return new CallExpr(tok.text(), args, tok.span().through(close.span()));
+            }
+            return new VarExpr(tok.text(), tok.span());
+        }
+        throw error(tok, "Expected pure expression, got '" + tok.text() + "'");
+    }
+
+    private WhenExprAst parseWhenExprAst() {
+        TplToken start = expectWord("when");
+        expect(Kind.LBRACE, "'{'");
+        List<RouteBranch> branches = new ArrayList<>();
+        ExprAst otherwise = null;
+        while (!at(Kind.RBRACE) && !at(Kind.EOF)) {
+            if (current().isWord("when")) {
+                TplToken w = advance();
+                ExprAst cond = parsePureExpr();
+                expect(Kind.FAT_ARROW, "'=>'");
+                ExprAst res = parseRouteArmResult();
+                branches.add(new RouteBranch(cond, res, w.span().through(res.span())));
+            } else if (current().isWord("otherwise")) {
+                TplToken o = advance();
+                if (otherwise != null) {
+                    throw error(o, "Duplicate 'otherwise' branch in when expression");
+                }
+                expect(Kind.FAT_ARROW, "'=>'");
+                otherwise = parseRouteArmResult();
+            } else {
+                // Allow concise `cond => result` inside `when { ... }` as well
+                ExprAst cond = parsePureExpr();
+                expect(Kind.FAT_ARROW, "'=>'");
+                ExprAst res = parseRouteArmResult();
+                branches.add(new RouteBranch(cond, res, cond.span().through(res.span())));
+            }
+            if (at(Kind.COMMA) || at(Kind.SEMICOLON)) {
+                advance();
+            }
+        }
+        TplToken close = expect(Kind.RBRACE, "'}'");
+        if (branches.isEmpty()) {
+            throw new TplDiagnosticException(start.span().through(close.span()),
+                "when expression requires at least one branch");
+        }
+        if (otherwise == null) {
+            throw new TplDiagnosticException(start.span().through(close.span()),
+                "when expression requires a total 'otherwise => ...' branch");
+        }
+        return new WhenExprAst(branches, otherwise, start.span().through(close.span()));
     }
 
     private ValueExpr parsePrimaryValue() {

@@ -1776,6 +1776,16 @@ public class PipelineTemplateConfigLoader {
                 throw new IllegalStateException(
                     "Step '" + name + "' declares accepts/terminal, but branch-aware routing requires version: 2");
             }
+            Optional<org.pipelineframework.config.expression.InlineStepContract> inlineExpression = Optional.empty();
+            if (stepMap.get("inlineExpression") instanceof Map<?, ?> exprMap) {
+                inlineExpression = Optional.of(
+                    org.pipelineframework.config.expression.PureExprCanonicalizer.fromStepMap(exprMap));
+            }
+            Optional<org.pipelineframework.config.parallel.ParallelForkJoinContract> parallel = Optional.empty();
+            if (stepMap.get("parallel") instanceof Map<?, ?> parMap) {
+                parallel = Optional.of(
+                    org.pipelineframework.config.parallel.ParallelContractCodec.fromMap(parMap));
+            }
             stepInfos.add(new PipelineTemplateStep(
                 name,
                 cardinality,
@@ -1793,7 +1803,9 @@ public class PipelineTemplateConfigLoader {
                 modelInputExcludes,
                 callContext,
                 deferredOperationOutputTypeName,
-                PipelineStepPagingSyntax.read(stepMap, name)));
+                PipelineStepPagingSyntax.read(stepMap, name),
+                inlineExpression,
+                parallel));
         }
         return stepInfos;
     }

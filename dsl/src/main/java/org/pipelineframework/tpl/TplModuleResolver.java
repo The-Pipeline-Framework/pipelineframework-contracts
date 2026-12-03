@@ -335,6 +335,37 @@ public final class TplModuleResolver {
                 m.explicitTargetUnion(),
                 m.arms().stream().map(a -> resolveArm(a, baseDir)).toList(),
                 m.span());
+            case ProjectStage p -> new ProjectStage(
+                p.inputParam(),
+                p.explicitOutputType(),
+                p.fields(),
+                p.explicitName(),
+                p.modifiers().stream().map(m -> resolveModifier(m, baseDir)).toList(),
+                p.span());
+            case RouteStage r -> new RouteStage(
+                r.inputParam(),
+                r.explicitOutputType(),
+                r.branches(),
+                r.otherwise(),
+                r.explicitName(),
+                r.modifiers().stream().map(m -> resolveModifier(m, baseDir)).toList(),
+                r.span());
+            case GuardStage g -> new GuardStage(
+                g.inputParam(),
+                g.predicate(),
+                g.rejectCode(),
+                g.rejectReason(),
+                g.explicitName(),
+                g.modifiers().stream().map(m -> resolveModifier(m, baseDir)).toList(),
+                g.span());
+            case ParallelStage par -> new ParallelStage(
+                par.explicitOutputType(),
+                par.arms().stream()
+                    .map(arm -> new ParallelArm(arm.armName(), resolveFlow(arm.flow(), baseDir), arm.span()))
+                    .toList(),
+                par.explicitName(),
+                par.modifiers().stream().map(m -> resolveModifier(m, baseDir)).toList(),
+                par.span());
         };
     }
 
@@ -397,6 +428,7 @@ public final class TplModuleResolver {
                 resolveValue(pipe.left(), baseDir),
                 resolveValue(pipe.right(), baseDir),
                 pipe.span());
+            case InlineProjectorVal proj -> proj;
             case StringVal s -> s;
             case BoolVal b -> b;
             case IntVal i -> i;
@@ -444,6 +476,10 @@ public final class TplModuleResolver {
                     } else if (arm.body() instanceof TerminalArm t) {
                         t.flow().ifPresent(TplModuleResolver::rejectIncludesInFlow);
                     }
+                }
+            } else if (stage instanceof ParallelStage p) {
+                for (ParallelArm arm : p.arms()) {
+                    rejectIncludesInFlow(arm.flow());
                 }
             }
         }

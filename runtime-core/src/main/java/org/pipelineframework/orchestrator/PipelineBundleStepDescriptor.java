@@ -25,8 +25,26 @@ public record PipelineBundleStepDescriptor(
     String runtimeClass,
     String clientClass,
     Map<String, Object> deferredCompletion,
-    Map<String, Object> paging
+    Map<String, Object> paging,
+    Map<String, Object> inlineExpression,
+    Map<String, Object> parallel
 ) {
+    public PipelineBundleStepDescriptor(
+        int index,
+        String authoredName,
+        String kind,
+        String cardinality,
+        String inputTypeId,
+        String outputTypeId,
+        String runtimeClass,
+        String clientClass,
+        Map<String, Object> deferredCompletion,
+        Map<String, Object> paging
+    ) {
+        this(index, authoredName, kind, cardinality, inputTypeId, outputTypeId,
+            runtimeClass, clientClass, deferredCompletion, paging, Map.of(), Map.of());
+    }
+
     public PipelineBundleStepDescriptor(
         int index,
         String authoredName,
@@ -39,11 +57,13 @@ public record PipelineBundleStepDescriptor(
         Map<String, Object> deferredCompletion
     ) {
         this(index, authoredName, kind, cardinality, inputTypeId, outputTypeId,
-            runtimeClass, clientClass, deferredCompletion, Map.of());
+            runtimeClass, clientClass, deferredCompletion, Map.of(), Map.of(), Map.of());
     }
 
     public PipelineBundleStepDescriptor {
         deferredCompletion = deferredCompletion == null ? Map.of() : Map.copyOf(deferredCompletion);
         paging = paging == null ? Map.of() : Map.copyOf(paging);
+        inlineExpression = inlineExpression == null ? Map.of() : Map.copyOf(inlineExpression);
+        parallel = parallel == null ? Map.of() : Map.copyOf(parallel);
     }
 }

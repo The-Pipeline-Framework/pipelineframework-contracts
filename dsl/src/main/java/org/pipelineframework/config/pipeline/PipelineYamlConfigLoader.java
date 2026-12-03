@@ -331,6 +331,10 @@ public class PipelineYamlConfigLoader {
             PipelineYamlQueryCapture queryCapture = readQueryCapture(stepMap, name);
             List<String> accepts = readStringList(stepMap, "accepts");
             boolean terminal = readBoolean(stepMap, "terminal", false);
+            Optional<org.pipelineframework.config.expression.InlineStepContract> inlineExpression =
+                readInlineExpression(stepMap, name, kind);
+            Optional<org.pipelineframework.config.parallel.ParallelForkJoinContract> parallel =
+                readParallelContract(stepMap, name, kind);
             if (name != null && !name.isBlank()) {
                 stepInfos.add(new PipelineYamlStep(
                     name,
@@ -355,7 +359,9 @@ public class PipelineYamlConfigLoader {
                     negativeCacheTtl,
                     callables,
                     dynamicOperation,
-                    PipelineStepPagingSyntax.read(stepMap, name)));
+                    PipelineStepPagingSyntax.read(stepMap, name),
+                    inlineExpression,
+                    parallel));
             }
         }
         validateDynamicOperationSources(stepInfos);
@@ -932,6 +938,26 @@ public class PipelineYamlConfigLoader {
             throw new IllegalArgumentException(
                 "step '" + stepName + "' await.completion must be defined as a map");
         }
+        boolean hasProjector = completionMap.containsKey("projector");
+        boolean hasInline = completionMap.containsKey("inlineProjector");
+        if (hasProjector && hasInline) {
+            throw new IllegalArgumentException(
+                "step '" + stepName + "' await.completion must declare either projector or inlineProjector, not both");
+        }
+        if (hasInline) {
+            if (!completionMap.keySet().equals(java.util.Set.of("type", "inlineProjector"))) {
+                throw new IllegalArgumentException(
+                    "step '" + stepName + "' await.completion supports only type and projector/inlineProjector");
+            }
+            String type = readString(completionMap, "type");
+            Object rawInline = completionMap.get("inlineProjector");
+            if (!(rawInline instanceof Map<?, ?> inlineMap)) {
+                throw new IllegalArgumentException(
+                    "step '" + stepName + "' await.completion.inlineProjector must be a map");
+            }
+            return Optional.of(PipelineYamlAwaitCompletion.inline(
+                type, org.pipelineframework.config.expression.PureExprCanonicalizer.fromProjectorMap(inlineMap)));
+        }
         if (!completionMap.keySet().equals(java.util.Set.of("type", "projector"))) {
             throw new IllegalArgumentException(
                 "step '" + stepName + "' await.completion supports only type and projector");
@@ -939,6 +965,44 @@ public class PipelineYamlConfigLoader {
         String type = readString(completionMap, "type");
         String projector = readString(completionMap, "projector");
         return Optional.of(new PipelineYamlAwaitCompletion(type, projector));
+    }
+
+    private Optional<org.pipelineframework.config.expression.InlineStepContract> readInlineExpression(
+        Map<?, ?> stepMap,
+        String stepName,
+        String kind
+    ) {
+        Object raw = stepMap.get("inlineExpression");
+        if (raw == null) {
+            if ("expression".equalsIgnoreCase(kind)) {
+                throw new IllegalArgumentException(
+                    "step '" + stepName + "' with kind 'expression' must declare an 'inlineExpression' contract");
+            }
+            return Optional.empty();
+        }
+        if (!(raw instanceof Map<?, ?> exprMap)) {
+            throw new IllegalArgumentException("step '" + stepName + "' inlineExpression must be a map");
+        }
+        return Optional.of(org.pipelineframework.config.expression.PureExprCanonicalizer.fromStepMap(exprMap));
+    }
+
+    private Optional<org.pipelineframework.config.parallel.ParallelForkJoinContract> readParallelContract(
+        Map<?, ?> stepMap,
+        String stepName,
+        String kind
+    ) {
+        Object raw = stepMap.get("parallel");
+        if (raw == null) {
+            if ("parallel".equalsIgnoreCase(kind)) {
+                throw new IllegalArgumentException(
+                    "step '" + stepName + "' with kind 'parallel' must declare a 'parallel' contract");
+            }
+            return Optional.empty();
+        }
+        if (!(raw instanceof Map<?, ?> parMap)) {
+            throw new IllegalArgumentException("step '" + stepName + "' parallel must be a map");
+        }
+        return Optional.of(org.pipelineframework.config.parallel.ParallelContractCodec.fromMap(parMap));
     }
 
     private PipelineYamlAwaitCorrelation readAwaitCorrelation(Map<?, ?> awaitMap) {

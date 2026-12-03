@@ -61,6 +61,15 @@ public record TplToken(Kind kind, String text, SourceSpan span) {
         SLASH,
         STAR,
         MINUS,
+        PLUS,
+        EQEQ,
+        BANGEQ,
+        LTE,
+        GTE,
+        ANDAND,
+        OROR,
+        BANG,
+        QMARK_QMARK,
         EOF
     }
 

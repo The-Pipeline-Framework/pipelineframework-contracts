@@ -59,7 +59,8 @@ final class ProtocolTypeResolver {
                     entry.getValue().config(), entry.getValue().policy()),
                 (left, right) -> { throw new IllegalStateException("duplicate callable alias: " + left.alias()); },
                 LinkedHashMap::new)), step.modelInputExcludes(), step.callContext(),
-            step.deferredOperationOutputTypeName().map(this::normalizeNullableContract), step.paging());
+            step.deferredOperationOutputTypeName().map(this::normalizeNullableContract), step.paging(),
+            step.inlineExpression(), step.parallel());
     }
 
     private String normalizeNullableContract(String contract) {

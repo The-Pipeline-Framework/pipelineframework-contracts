@@ -274,7 +274,7 @@ public final class TplAst {
     }
 
     /** Stage inside a {@link FlowChain}. */
-    public sealed interface Stage permits StepStage, MatchStage {
+    public sealed interface Stage permits StepStage, MatchStage, ProjectStage, RouteStage, GuardStage, ParallelStage {
         SourceSpan span();
     }
 
@@ -376,7 +376,7 @@ public final class TplAst {
     /** Structured configuration and argument literal values. */
     public sealed interface ValueExpr
         permits StringVal, IncludeVal, BoolVal, IntVal, DecimalVal, DurationVal,
-                IdentVal, ListVal, MapVal, CallVal, PipeVal {
+                IdentVal, ListVal, MapVal, CallVal, PipeVal, InlineProjectorVal {
         SourceSpan span();
     }
 
@@ -426,5 +426,151 @@ public final class TplAst {
     }
 
     public record PipeVal(ValueExpr left, ValueExpr right, SourceSpan span) implements ValueExpr {
+    }
+
+    /** Inline pure completion projector inside {@code .await(completion = Answer |> (pending, answer) => ...)}. */
+    public record InlineProjectorVal(
+        String pendingParam,
+        String answerParam,
+        ExprAst body,
+        SourceSpan span
+    ) implements ValueExpr {
+    }
+
+    /** Pure inline record projection stage: {@code .project (-> TargetRecord)? { field = expr, ... }}. */
+    public record ProjectStage(
+        String inputParam,
+        Optional<String> explicitOutputType,
+        Map<String, ExprAst> fields,
+        Optional<String> explicitName,
+        List<StepModifier> modifiers,
+        SourceSpan span
+    ) implements Stage {
+        public ProjectStage {
+            fields = Collections.unmodifiableMap(new LinkedHashMap<>(fields));
+            modifiers = List.copyOf(modifiers);
+        }
+    }
+
+    /** Conditional arm inside {@link RouteStage} or {@link WhenExprAst}. */
+    public record RouteBranch(
+        ExprAst condition,
+        ExprAst result,
+        SourceSpan span
+    ) {
+    }
+
+    /** Total conditional routing stage: {@code .route -> TargetUnion { when ... => ... otherwise => ... }}. */
+    public record RouteStage(
+        String inputParam,
+        Optional<String> explicitOutputType,
+        List<RouteBranch> branches,
+        ExprAst otherwise,
+        Optional<String> explicitName,
+        List<StepModifier> modifiers,
+        SourceSpan span
+    ) implements Stage {
+        public RouteStage {
+            branches = List.copyOf(branches);
+            modifiers = List.copyOf(modifiers);
+        }
+    }
+
+    /** Pure inline guard stage: {@code .guard(predicate, reject = { code: "...", reason: expr })}. */
+    public record GuardStage(
+        String inputParam,
+        ExprAst predicate,
+        String rejectCode,
+        ExprAst rejectReason,
+        Optional<String> explicitName,
+        List<StepModifier> modifiers,
+        SourceSpan span
+    ) implements Stage {
+        public GuardStage {
+            modifiers = List.copyOf(modifiers);
+        }
+    }
+
+    /** Single named arm inside {@link ParallelStage}. */
+    public record ParallelArm(
+        String armName,
+        FlowChain flow,
+        SourceSpan span
+    ) {
+    }
+
+    /** Structured single-engine parallel fork-join stage: {@code .par (-> TargetRecord)? { arm1 = ..., arm2 = ... }}. */
+    public record ParallelStage(
+        Optional<String> explicitOutputType,
+        List<ParallelArm> arms,
+        Optional<String> explicitName,
+        List<StepModifier> modifiers,
+        SourceSpan span
+    ) implements Stage {
+        public ParallelStage {
+            arms = List.copyOf(arms);
+            modifiers = List.copyOf(modifiers);
+        }
+    }
+
+    /** Untyped source AST for pure inline expressions (ADR-0097). */
+    public sealed interface ExprAst permits
+        VarExpr, FieldExpr, StringExpr, IntExpr, DecimalExpr, BoolExpr, NullExpr, AbsentExpr,
+        CoalesceExpr, UnaryExpr, BinaryExpr, CallExpr, RecordExpr, VariantExpr, WhenExprAst {
+        SourceSpan span();
+    }
+
+    public record VarExpr(String name, SourceSpan span) implements ExprAst {
+    }
+
+    public record FieldExpr(ExprAst target, String field, SourceSpan span) implements ExprAst {
+    }
+
+    public record StringExpr(String value, SourceSpan span) implements ExprAst {
+    }
+
+    public record IntExpr(long value, SourceSpan span) implements ExprAst {
+    }
+
+    public record DecimalExpr(java.math.BigDecimal value, SourceSpan span) implements ExprAst {
+    }
+
+    public record BoolExpr(boolean value, SourceSpan span) implements ExprAst {
+    }
+
+    public record NullExpr(SourceSpan span) implements ExprAst {
+    }
+
+    public record AbsentExpr(SourceSpan span) implements ExprAst {
+    }
+
+    public record CoalesceExpr(ExprAst primary, ExprAst fallback, SourceSpan span) implements ExprAst {
+    }
+
+    public record UnaryExpr(String op, ExprAst operand, SourceSpan span) implements ExprAst {
+    }
+
+    public record BinaryExpr(String op, ExprAst left, ExprAst right, SourceSpan span) implements ExprAst {
+    }
+
+    public record CallExpr(String callee, List<ExprAst> args, SourceSpan span) implements ExprAst {
+        public CallExpr {
+            args = List.copyOf(args);
+        }
+    }
+
+    public record RecordExpr(Optional<String> typeName, Map<String, ExprAst> fields, SourceSpan span) implements ExprAst {
+        public RecordExpr {
+            fields = Collections.unmodifiableMap(new LinkedHashMap<>(fields));
+        }
+    }
+
+    public record VariantExpr(String discriminator, ExprAst payload, SourceSpan span) implements ExprAst {
+    }
+
+    public record WhenExprAst(List<RouteBranch> branches, ExprAst otherwise, SourceSpan span) implements ExprAst {
+        public WhenExprAst {
+            branches = List.copyOf(branches);
+        }
     }
 }

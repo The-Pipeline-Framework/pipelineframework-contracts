@@ -94,15 +94,60 @@ public final class TplLexer {
                 case ')' -> { advance(); tokens.add(tok(TplToken.Kind.RPAREN, ")", startLine, startCol)); }
                 case '[' -> { advance(); tokens.add(tok(TplToken.Kind.LBRACKET, "[", startLine, startCol)); }
                 case ']' -> { advance(); tokens.add(tok(TplToken.Kind.RBRACKET, "]", startLine, startCol)); }
-                case '<' -> { advance(); tokens.add(tok(TplToken.Kind.LT, "<", startLine, startCol)); }
-                case '>' -> { advance(); tokens.add(tok(TplToken.Kind.GT, ">", startLine, startCol)); }
+                case '<' -> {
+                    advance();
+                    if (pos < length && peek() == '=') {
+                        advance();
+                        tokens.add(tok(TplToken.Kind.LTE, "<=", startLine, startCol, line, col - 1));
+                    } else {
+                        tokens.add(tok(TplToken.Kind.LT, "<", startLine, startCol));
+                    }
+                }
+                case '>' -> {
+                    advance();
+                    if (pos < length && peek() == '=') {
+                        advance();
+                        tokens.add(tok(TplToken.Kind.GTE, ">=", startLine, startCol, line, col - 1));
+                    } else {
+                        tokens.add(tok(TplToken.Kind.GT, ">", startLine, startCol));
+                    }
+                }
                 case ',' -> { advance(); tokens.add(tok(TplToken.Kind.COMMA, ",", startLine, startCol)); }
                 case ':' -> { advance(); tokens.add(tok(TplToken.Kind.COLON, ":", startLine, startCol)); }
                 case ';' -> { advance(); tokens.add(tok(TplToken.Kind.SEMICOLON, ";", startLine, startCol)); }
-                case '?' -> { advance(); tokens.add(tok(TplToken.Kind.QUESTION, "?", startLine, startCol)); }
+                case '?' -> {
+                    advance();
+                    if (pos < length && peek() == '?') {
+                        advance();
+                        tokens.add(tok(TplToken.Kind.QMARK_QMARK, "??", startLine, startCol, line, col - 1));
+                    } else {
+                        tokens.add(tok(TplToken.Kind.QUESTION, "?", startLine, startCol));
+                    }
+                }
                 case '@' -> { advance(); tokens.add(tok(TplToken.Kind.AT, "@", startLine, startCol)); }
                 case '/' -> { advance(); tokens.add(tok(TplToken.Kind.SLASH, "/", startLine, startCol)); }
                 case '*' -> { advance(); tokens.add(tok(TplToken.Kind.STAR, "*", startLine, startCol)); }
+                case '+' -> { advance(); tokens.add(tok(TplToken.Kind.PLUS, "+", startLine, startCol)); }
+                case '!' -> {
+                    advance();
+                    if (pos < length && peek() == '=') {
+                        advance();
+                        tokens.add(tok(TplToken.Kind.BANGEQ, "!=", startLine, startCol, line, col - 1));
+                    } else {
+                        tokens.add(tok(TplToken.Kind.BANG, "!", startLine, startCol));
+                    }
+                }
+                case '&' -> {
+                    advance();
+                    if (pos < length && peek() == '&') {
+                        advance();
+                        tokens.add(tok(TplToken.Kind.ANDAND, "&&", startLine, startCol, line, col - 1));
+                    } else {
+                        throw new TplDiagnosticException(
+                            SourceSpan.point(resource, startLine, startCol),
+                            "Unexpected character '&' (did you mean '&&'?)");
+                    }
+                }
                 case '.' -> {
                     advance();
                     if (pos < length && peek() == '.') {
@@ -117,6 +162,9 @@ public final class TplLexer {
                     if (pos < length && peek() == '>') {
                         advance();
                         tokens.add(tok(TplToken.Kind.FAT_ARROW, "=>", startLine, startCol, line, col - 1));
+                    } else if (pos < length && peek() == '=') {
+                        advance();
+                        tokens.add(tok(TplToken.Kind.EQEQ, "==", startLine, startCol, line, col - 1));
                     } else {
                         tokens.add(tok(TplToken.Kind.EQUALS, "=", startLine, startCol));
                     }
@@ -135,6 +183,9 @@ public final class TplLexer {
                     if (pos < length && peek() == '>') {
                         advance();
                         tokens.add(tok(TplToken.Kind.PIPE_GT, "|>", startLine, startCol, line, col - 1));
+                    } else if (pos < length && peek() == '|') {
+                        advance();
+                        tokens.add(tok(TplToken.Kind.OROR, "||", startLine, startCol, line, col - 1));
                     } else {
                         tokens.add(tok(TplToken.Kind.PIPE, "|", startLine, startCol));
                     }
