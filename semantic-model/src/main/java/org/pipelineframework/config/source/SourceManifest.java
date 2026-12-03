@@ -21,7 +21,9 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Comparator;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -71,9 +73,12 @@ public record SourceManifest(
         Objects.requireNonNull(rootResource, "rootResource must not be null");
         Objects.requireNonNull(entries, "entries must not be null");
         Objects.requireNonNull(combinedDigest, "combinedDigest must not be null");
-        entries = entries.stream()
-            .sorted(Comparator.comparing(Entry::relativePath).thenComparing(entry -> entry.kind().name()))
-            .toList();
+        entries = canonicalizeEntries(entries);
+        String expected = computeCombinedDigest(entries);
+        if (!expected.equals(combinedDigest)) {
+            throw new IllegalArgumentException(
+                "SourceManifest combinedDigest '" + combinedDigest + "' does not match canonical entries digest '" + expected + "'");
+        }
     }
 
     /**
@@ -86,19 +91,41 @@ public record SourceManifest(
     public static SourceManifest of(String rootResource, List<Entry> entries) {
         Objects.requireNonNull(rootResource, "rootResource must not be null");
         Objects.requireNonNull(entries, "entries must not be null");
-        List<Entry> sorted = entries.stream()
+        List<Entry> canonical = canonicalizeEntries(entries);
+        return new SourceManifest(rootResource, canonical, computeCombinedDigest(canonical));
+    }
+
+    private record EntryKey(String relativePath, EntryKind kind) {
+    }
+
+    private static List<Entry> canonicalizeEntries(List<Entry> entries) {
+        Map<EntryKey, Entry> byIdentity = new LinkedHashMap<>();
+        for (Entry entry : entries) {
+            Objects.requireNonNull(entry, "manifest entry must not be null");
+            EntryKey key = new EntryKey(entry.relativePath(), entry.kind());
+            Entry existing = byIdentity.putIfAbsent(key, entry);
+            if (existing != null && !existing.sha256().equals(entry.sha256())) {
+                throw new IllegalArgumentException(
+                    "Conflicting SHA-256 digests for " + entry.kind() + " '" + entry.relativePath() + "'");
+            }
+        }
+        return byIdentity.values().stream()
             .sorted(Comparator.comparing(Entry::relativePath).thenComparing(entry -> entry.kind().name()))
             .toList();
+    }
+
+    private static String computeCombinedDigest(List<Entry> canonicalEntries) {
         StringBuilder canonical = new StringBuilder();
-        for (Entry entry : sorted) {
-            canonical.append(entry.kind().name())
-                .append(':')
-                .append(entry.relativePath())
-                .append('=')
-                .append(entry.sha256())
+        for (Entry entry : canonicalEntries) {
+            String kind = entry.kind().name();
+            String path = entry.relativePath();
+            String sha = entry.sha256();
+            canonical.append(kind.length()).append(':').append(kind)
+                .append('|').append(path.length()).append(':').append(path)
+                .append('|').append(sha.length()).append(':').append(sha)
                 .append('\n');
         }
-        return new SourceManifest(rootResource, sorted, sha256Hex(canonical.toString()));
+        return sha256Hex(canonical.toString());
     }
 
     /**

@@ -18,6 +18,7 @@ package org.pipelineframework.tpl;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 
 import org.pipelineframework.config.source.SourceSpan;
@@ -246,22 +247,33 @@ public final class TplLexer {
             if (numStart == i || i >= n) {
                 throw new TplDiagnosticException(span, "Invalid duration literal '" + raw + "'");
             }
-            long value = Long.parseLong(raw.substring(numStart, i));
+            long value;
+            try {
+                value = Long.parseLong(raw.substring(numStart, i));
+            } catch (NumberFormatException e) {
+                throw new TplDiagnosticException(
+                    span, "Duration component out of 64-bit integer range in '" + raw + "'", e);
+            }
             int unitStart = i;
             while (i < n && isAsciiLetter(raw.charAt(i))) {
                 i++;
             }
             String unit = raw.substring(unitStart, i);
             matchedAny = true;
-            switch (unit) {
-                case "d" -> days += value;
-                case "h" -> hours += value;
-                case "m" -> minutes += value;
-                case "s" -> seconds += value;
-                case "ms" -> millis += value;
-                default -> throw new TplDiagnosticException(
-                    span,
-                    "Unsupported duration unit '" + unit + "' in '" + raw + "' (expected d, h, m, s, or ms)");
+            try {
+                switch (unit) {
+                    case "d" -> days = Math.addExact(days, value);
+                    case "h" -> hours = Math.addExact(hours, value);
+                    case "m" -> minutes = Math.addExact(minutes, value);
+                    case "s" -> seconds = Math.addExact(seconds, value);
+                    case "ms" -> millis = Math.addExact(millis, value);
+                    default -> throw new TplDiagnosticException(
+                        span,
+                        "Unsupported duration unit '" + unit + "' in '" + raw + "' (expected d, h, m, s, or ms)");
+                }
+            } catch (ArithmeticException e) {
+                throw new TplDiagnosticException(
+                    span, "Duration literal overflows 64-bit integer range in '" + raw + "'", e);
             }
         }
         if (!matchedAny) {
@@ -280,12 +292,17 @@ public final class TplLexer {
                 iso.append(minutes).append('M');
             }
             if (millis > 0) {
-                long totalMillis = seconds * 1000L + millis;
-                long wholeSec = totalMillis / 1000L;
-                long remMs = totalMillis % 1000L;
+                long wholeSec;
+                try {
+                    wholeSec = Math.addExact(seconds, millis / 1000L);
+                } catch (ArithmeticException e) {
+                    throw new TplDiagnosticException(
+                        span, "Duration literal overflows 64-bit seconds range in '" + raw + "'", e);
+                }
+                long remMs = millis % 1000L;
                 iso.append(wholeSec);
                 if (remMs > 0) {
-                    String frac = String.format("%03d", remMs).replaceAll("0+$", "");
+                    String frac = String.format(Locale.ROOT, "%03d", remMs).replaceAll("0+$", "");
                     iso.append('.').append(frac);
                 }
                 iso.append('S');
@@ -325,22 +342,24 @@ public final class TplLexer {
                     case 'r' -> sb.append('\r');
                     case 't' -> sb.append('\t');
                     case 'u' -> {
+                        int escLine = line;
+                        int escCol = col - 2;
                         if (pos + 4 > length) {
                             throw new TplDiagnosticException(
-                                SourceSpan.point(resource, line, col),
+                                SourceSpan.point(resource, escLine, Math.max(1, escCol)),
                                 "Invalid unicode escape in string literal");
                         }
                         String hex = source.substring(pos, pos + 4);
                         for (int k = 0; k < 4; k++) {
+                            char hc = hex.charAt(k);
+                            if (!isAsciiHexDigit(hc)) {
+                                throw new TplDiagnosticException(
+                                    SourceSpan.point(resource, escLine, Math.max(1, escCol)),
+                                    "Invalid unicode escape '\\u" + hex + "' (expected four ASCII hex digits)");
+                            }
                             advance();
                         }
-                        try {
-                            sb.append((char) Integer.parseInt(hex, 16));
-                        } catch (NumberFormatException e) {
-                            throw new TplDiagnosticException(
-                                SourceSpan.point(resource, line, col),
-                                "Invalid unicode escape '\\u" + hex + "'");
-                        }
+                        sb.append((char) Integer.parseInt(hex, 16));
                     }
                     default -> throw new TplDiagnosticException(
                         SourceSpan.point(resource, line, col - 1),
@@ -424,6 +443,10 @@ public final class TplLexer {
 
     private static boolean isDigit(char c) {
         return c >= '0' && c <= '9';
+    }
+
+    private static boolean isAsciiHexDigit(char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
     }
 
     private static boolean isAsciiLetter(char c) {

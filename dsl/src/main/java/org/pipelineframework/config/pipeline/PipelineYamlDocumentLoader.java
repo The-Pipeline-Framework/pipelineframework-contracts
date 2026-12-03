@@ -58,8 +58,12 @@ public final class PipelineYamlDocumentLoader {
         }
     }
 
-    private static final Pattern TPL_HEADER = Pattern.compile(
-        "^(?:module|app|import|connector|source|publish|aspect|use|java|record|wrap|alias|union|pipeline)\\s+[^:]");
+    private static final Pattern TPL_PIPELINE_HEADER = Pattern.compile(
+        "^pipeline\\s+[A-Za-z_][A-Za-z0-9_-]*\\s*:.*->");
+    private static final Pattern TPL_USE_BLOCK_HEADER = Pattern.compile(
+        "^use\\s+block\\s+\\S+");
+    private static final Pattern TPL_OTHER_HEADER = Pattern.compile(
+        "^(?:module|app|import|connector|source|publish|aspect|java|record|wrap|alias|union)\\s+[^:]");
 
     /** Load a pipeline YAML or TPL document from a UTF-8 input stream, closing the stream after reading. */
     public Object load(InputStream inputStream) {
@@ -85,7 +89,8 @@ public final class PipelineYamlDocumentLoader {
     public Object load(InputStream inputStream, String resourceName) {
         try (Reader reader = new InputStreamReader(inputStream, StandardCharsets.UTF_8)) {
             String source = readSource(reader);
-            if (TplCompilerFrontend.isTplResourceName(resourceName) || looksLikeTpl(source)) {
+            if (TplCompilerFrontend.isTplResourceName(resourceName)
+                || (!isExplicitYamlResourceName(resourceName) && looksLikeTpl(source))) {
                 return TplCompilerFrontend.compileString(resourceName, source).document();
             }
             return parse(source);
@@ -105,6 +110,14 @@ public final class PipelineYamlDocumentLoader {
         } catch (IOException e) {
             throw new IllegalStateException("Failed to read pipeline config from reader", e);
         }
+    }
+
+    private static boolean isExplicitYamlResourceName(String resourceName) {
+        if (resourceName == null) {
+            return false;
+        }
+        String lower = resourceName.trim().toLowerCase(java.util.Locale.ROOT);
+        return lower.endsWith(".yaml") || lower.endsWith(".yml");
     }
 
     private static boolean looksLikeTpl(String source) {
@@ -139,7 +152,55 @@ public final class PipelineYamlDocumentLoader {
         }
         int lineEnd = source.indexOf('\n', i);
         String firstLine = (lineEnd < 0 ? source.substring(i) : source.substring(i, lineEnd)).trim();
-        return TPL_HEADER.matcher(firstLine).find();
+        if (TPL_PIPELINE_HEADER.matcher(firstLine).find()) {
+            return true;
+        }
+        if (isYamlMappingEntry(firstLine)) {
+            return false;
+        }
+        return TPL_USE_BLOCK_HEADER.matcher(firstLine).find()
+            || TPL_OTHER_HEADER.matcher(firstLine).find();
+    }
+
+    private static boolean isYamlMappingEntry(String line) {
+        boolean inDouble = false;
+        boolean inSingle = false;
+        int depth = 0;
+        int len = line.length();
+        for (int idx = 0; idx < len; idx++) {
+            char c = line.charAt(idx);
+            if (inDouble) {
+                if (c == '\\' && idx + 1 < len) {
+                    idx++;
+                } else if (c == '"') {
+                    inDouble = false;
+                }
+                continue;
+            }
+            if (inSingle) {
+                if (c == '\'') {
+                    inSingle = false;
+                }
+                continue;
+            }
+            if (c == '/' && idx + 1 < len && line.charAt(idx + 1) == '/') {
+                break;
+            }
+            if (c == '"') {
+                inDouble = true;
+            } else if (c == '\'') {
+                inSingle = true;
+            } else if (c == '{' || c == '(' || c == '[') {
+                depth++;
+            } else if (c == '}' || c == ')' || c == ']') {
+                depth = Math.max(0, depth - 1);
+            } else if (c == ':' && depth == 0) {
+                if (idx + 1 == len || Character.isWhitespace(line.charAt(idx + 1))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private Object parse(String source) {

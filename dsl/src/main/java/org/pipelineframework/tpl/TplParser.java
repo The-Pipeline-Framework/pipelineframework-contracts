@@ -32,9 +32,12 @@ import org.pipelineframework.tpl.TplToken.Kind;
  */
 public final class TplParser {
 
+    private static final int MAX_VALUE_DEPTH = 128;
+
     private final String resource;
     private final List<TplToken> tokens;
     private int pos;
+    private int valueDepth;
 
     private TplParser(String resource, List<TplToken> tokens) {
         this.resource = Objects.requireNonNull(resource, "resource must not be null");
@@ -157,7 +160,8 @@ public final class TplParser {
         TplToken prev = advance();
         sb.append(prev.text());
         while (!at(Kind.EOF) && current().immediatelyFollows(prev)
-            && (at(Kind.DOT) || at(Kind.DOTDOT) || at(Kind.SLASH) || at(Kind.IDENT) || at(Kind.MINUS))) {
+            && (at(Kind.DOT) || at(Kind.DOTDOT) || at(Kind.SLASH)
+                || at(Kind.IDENT) || at(Kind.MINUS) || at(Kind.INT) || at(Kind.DECIMAL))) {
             prev = advance();
             sb.append(prev.text());
         }
@@ -439,7 +443,7 @@ public final class TplParser {
             expect(Kind.EQUALS, "'='");
             ValueExpr val = parseValueExpr();
             constraints.put(key, val);
-            if (at(Kind.COMMA)) {
+            if (at(Kind.COMMA) && peekAt(1).kind() == Kind.IDENT && peekAt(2).kind() == Kind.EQUALS) {
                 advance();
             } else {
                 break;
@@ -452,9 +456,18 @@ public final class TplParser {
         if (start.isWord("list") && peekAt(1).kind() == Kind.LT) {
             advance(); // list
             advance(); // <
+            if (current().isWord("list") && peekAt(1).kind() == Kind.LT) {
+                throw error(current(), "Nested list<list<...>> is not supported in canonical v3 types");
+            }
             TypeRef elem = parseTypeRef();
             if (elem.repeated()) {
                 throw error(start, "Nested list<list<...>> is not supported in canonical v3 types");
+            }
+            if (elem.nullable()) {
+                throw new TplDiagnosticException(
+                    elem.span(),
+                    "Nullable list element type '" + elem.name()
+                        + "?' is not supported in canonical v3 repeated fields");
             }
             expect(Kind.GT, "'>'");
             Optional<Integer> min = Optional.empty();
@@ -534,7 +547,16 @@ public final class TplParser {
         String target;
         Map<String, ValueExpr> options = new LinkedHashMap<>();
         if (current().isWord("subscription") || current().isWord("checkpoint")) {
-            kind = advance().text();
+            TplToken kindTok = advance();
+            kind = kindTok.text();
+            if ("from".equals(keyword) && "checkpoint".equals(kind)) {
+                throw error(kindTok,
+                    "Input boundary 'from' cannot use 'checkpoint(...)'; use 'from subscription(...)' on inputs and 'to checkpoint(...)' on outputs");
+            }
+            if ("to".equals(keyword) && "subscription".equals(kind)) {
+                throw error(kindTok,
+                    "Output boundary 'to' cannot use 'subscription(...)'; use 'to checkpoint(...)' on outputs and 'from subscription(...)' on inputs");
+            }
             expect(Kind.LPAREN, "'('");
             target = at(Kind.STRING) ? advance().text() : parseKebabIdent();
             expect(Kind.RPAREN, "')'");
@@ -859,7 +881,15 @@ public final class TplParser {
                 }
                 // terminal(a) pass-through
                 if (at(Kind.IDENT)) {
-                    advance();
+                    TplToken identTok = advance();
+                    if (binding.isEmpty() || !identTok.text().equals(binding.orElseThrow())) {
+                        throw error(identTok,
+                            binding.isPresent()
+                                ? "Unknown binding '" + identTok.text() + "' in terminal(...); expected '"
+                                    + binding.orElseThrow() + "'"
+                                : "Unexpected identifier '" + identTok.text()
+                                    + "' in terminal(...); arm declares no binding");
+                    }
                 }
                 TplToken close = expect(Kind.RPAREN, "')'");
                 return new TerminalArm(Optional.empty(), tok.span().through(close.span()));
@@ -900,7 +930,7 @@ public final class TplParser {
         }
         if (at(Kind.INT)) {
             advance();
-            return new IntVal(Long.parseLong(tok.text()), tok.span());
+            return new IntVal(parseLongLiteral(tok.text(), tok.span()), tok.span());
         }
         if (at(Kind.DECIMAL)) {
             advance();
@@ -911,7 +941,8 @@ public final class TplParser {
             TplToken num = current();
             if (at(Kind.INT)) {
                 advance();
-                return new IntVal(-Long.parseLong(num.text()), tok.span().through(num.span()));
+                SourceSpan fullSpan = tok.span().through(num.span());
+                return new IntVal(parseLongLiteral("-" + num.text(), fullSpan), fullSpan);
             }
             if (at(Kind.DECIMAL)) {
                 advance();
@@ -939,25 +970,30 @@ public final class TplParser {
         if (at(Kind.IDENT)) {
             String ident = parseDottedKebabIdent();
             if (at(Kind.LPAREN)) {
-                advance();
-                List<ValueExpr> positional = new ArrayList<>();
-                Map<String, ValueExpr> named = new LinkedHashMap<>();
-                while (!at(Kind.RPAREN) && !at(Kind.EOF)) {
-                    if (isNamedArgAhead()) {
-                        String key = at(Kind.STRING) ? advance().text() : expect(Kind.IDENT, "argument name").text();
-                        advance(); // '=' or ':'
-                        named.put(key, parseValueExpr());
-                    } else {
-                        positional.add(parseValueExpr());
+                TplToken open = advance();
+                enterValueNesting(open);
+                try {
+                    List<ValueExpr> positional = new ArrayList<>();
+                    Map<String, ValueExpr> named = new LinkedHashMap<>();
+                    while (!at(Kind.RPAREN) && !at(Kind.EOF)) {
+                        if (isNamedArgAhead()) {
+                            String key = at(Kind.STRING) ? advance().text() : expect(Kind.IDENT, "argument name").text();
+                            advance(); // '=' or ':'
+                            named.put(key, parseValueExpr());
+                        } else {
+                            positional.add(parseValueExpr());
+                        }
+                        if (at(Kind.COMMA)) {
+                            advance();
+                        } else {
+                            break;
+                        }
                     }
-                    if (at(Kind.COMMA)) {
-                        advance();
-                    } else {
-                        break;
-                    }
+                    TplToken close = expect(Kind.RPAREN, "')'");
+                    return new CallVal(ident, positional, named, tok.span().through(close.span()));
+                } finally {
+                    valueDepth--;
                 }
-                TplToken close = expect(Kind.RPAREN, "')'");
-                return new CallVal(ident, positional, named, tok.span().through(close.span()));
             }
             return new IdentVal(ident, tok.span().through(previous().span()));
         }
@@ -966,42 +1002,67 @@ public final class TplParser {
 
     private ListVal parseListVal() {
         TplToken open = expect(Kind.LBRACKET, "'['");
-        List<ValueExpr> items = new ArrayList<>();
-        while (!at(Kind.RBRACKET) && !at(Kind.EOF)) {
-            items.add(parseValueExpr());
-            if (at(Kind.COMMA)) {
-                advance();
-            } else {
-                break;
+        enterValueNesting(open);
+        try {
+            List<ValueExpr> items = new ArrayList<>();
+            while (!at(Kind.RBRACKET) && !at(Kind.EOF)) {
+                items.add(parseValueExpr());
+                if (at(Kind.COMMA)) {
+                    advance();
+                } else {
+                    break;
+                }
             }
+            TplToken close = expect(Kind.RBRACKET, "']'");
+            return new ListVal(items, open.span().through(close.span()));
+        } finally {
+            valueDepth--;
         }
-        TplToken close = expect(Kind.RBRACKET, "']'");
-        return new ListVal(items, open.span().through(close.span()));
     }
 
     private MapVal parseMapBlock() {
         TplToken open = expect(Kind.LBRACE, "'{'");
-        Map<String, ValueExpr> entries = new LinkedHashMap<>();
-        while (!at(Kind.RBRACE) && !at(Kind.EOF)) {
-            String key;
-            if (at(Kind.STRING)) {
-                key = advance().text();
-            } else {
-                key = parseDottedKebabIdent();
+        enterValueNesting(open);
+        try {
+            Map<String, ValueExpr> entries = new LinkedHashMap<>();
+            while (!at(Kind.RBRACE) && !at(Kind.EOF)) {
+                String key;
+                if (at(Kind.STRING)) {
+                    key = advance().text();
+                } else {
+                    key = parseDottedKebabIdent();
+                }
+                if (at(Kind.EQUALS) || at(Kind.COLON)) {
+                    advance();
+                } else {
+                    throw error(current(), "Expected '=' or ':' after key '" + key + "'");
+                }
+                ValueExpr value = parseValueExpr();
+                entries.put(key, value);
+                if (at(Kind.COMMA) || at(Kind.SEMICOLON)) {
+                    advance();
+                }
             }
-            if (at(Kind.EQUALS) || at(Kind.COLON)) {
-                advance();
-            } else {
-                throw error(current(), "Expected '=' or ':' after key '" + key + "'");
-            }
-            ValueExpr value = parseValueExpr();
-            entries.put(key, value);
-            if (at(Kind.COMMA) || at(Kind.SEMICOLON)) {
-                advance();
-            }
+            TplToken close = expect(Kind.RBRACE, "'}'");
+            return new MapVal(entries, open.span().through(close.span()));
+        } finally {
+            valueDepth--;
         }
-        TplToken close = expect(Kind.RBRACE, "'}'");
-        return new MapVal(entries, open.span().through(close.span()));
+    }
+
+    private void enterValueNesting(TplToken tok) {
+        if (valueDepth >= MAX_VALUE_DEPTH) {
+            throw error(tok, "Value nesting exceeds maximum supported depth (" + MAX_VALUE_DEPTH + ")");
+        }
+        valueDepth++;
+    }
+
+    private static long parseLongLiteral(String text, SourceSpan span) {
+        try {
+            return Long.parseLong(text);
+        } catch (NumberFormatException e) {
+            throw new TplDiagnosticException(span, "Integer literal out of 64-bit signed range: '" + text + "'", e);
+        }
     }
 
     private String parseDottedIdent() {

@@ -1,0 +1,381 @@
+/*
+ * Copyright (c) 2026 Mariano Barcia
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.pipelineframework.tpl;
+
+import java.io.ByteArrayInputStream;
+import java.io.StringReader;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pipelineframework.config.pipeline.PipelineYamlConfigLocator;
+import org.pipelineframework.config.pipeline.PipelineYamlDocumentLoader;
+import org.pipelineframework.config.source.SourceManifest;
+import org.pipelineframework.config.source.SourceSpan;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Focused regression coverage for all 36 CodeRabbit review findings on PR #75.
+ */
+class TplCodeRabbitRegressionTest {
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void lexerHandlesDurationBoundsOverflowLocaleAndStrictUnicodeEscapes() {
+        SourceSpan span = SourceSpan.point("test.tpl", 1, 1);
+
+        // #1 oversized duration component -> TplDiagnosticException
+        assertThrows(TplDiagnosticException.class,
+            () -> TplLexer.parseDurationToIso("9223372036854775808s", span));
+
+        // #2 repeated unit accumulation overflow -> TplDiagnosticException (valid 1s2s stays allowed)
+        assertEquals("PT3S", TplLexer.parseDurationToIso("1s2s", span));
+        assertThrows(TplDiagnosticException.class,
+            () -> TplLexer.parseDurationToIso("9223372036854775807s9223372036854775807s3s", span));
+
+        // #3 large seconds + millis avoids seconds * 1000L overflow
+        assertEquals("PT10000000000000000.001S", TplLexer.parseDurationToIso("10000000000000000s1ms", span));
+        assertEquals("PT10000000000000002.5S", TplLexer.parseDurationToIso("10000000000000000s2500ms", span));
+
+        // #4 Locale.ROOT ensures ASCII digits even under Arabic-Indic default locale
+        Locale prevFormat = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("ar-EG-u-nu-arab"));
+            assertEquals("PT0.005S", TplLexer.parseDurationToIso("5ms", span));
+        } finally {
+            Locale.setDefault(Locale.Category.FORMAT, prevFormat);
+        }
+
+        // #5 strict 4 ASCII hex digits in unicode escapes
+        List<TplToken> ok = TplLexer.tokenize("ok.tpl", "\"\\u0041\"");
+        assertEquals("A", ok.get(0).text());
+        assertThrows(TplDiagnosticException.class, () -> TplLexer.tokenize("bad.tpl", "\"\\u+041\""));
+        assertThrows(TplDiagnosticException.class, () -> TplLexer.tokenize("bad2.tpl", "\"\\u-041\""));
+    }
+
+    @Test
+    void sourceSpanAndSourceManifestEnforceCoordinateAndDigestInvariants() {
+        // #30 endColumn < 1 rejected even on later lines
+        assertThrows(IllegalArgumentException.class, () -> new SourceSpan("pipeline.tpl", 1, 3, 2, 0));
+        assertDoesNotThrow(() -> new SourceSpan("pipeline.tpl", 1, 3, 2, 1));
+
+        SourceManifest.Entry e1 = new SourceManifest.Entry("a.tpl", SourceManifest.EntryKind.INCLUDE, "1".repeat(64));
+        SourceManifest.Entry e2 = new SourceManifest.Entry("b.tpl", SourceManifest.EntryKind.INCLUDE, "2".repeat(64));
+
+        // #27 constructor rejects mismatched digest
+        assertThrows(IllegalArgumentException.class,
+            () -> new SourceManifest("root.tpl", List.of(e1), "unrelated"));
+
+        // #28 conflicting hashes for same (relativePath, kind) rejected
+        SourceManifest.Entry conflicting = new SourceManifest.Entry("a.tpl", SourceManifest.EntryKind.INCLUDE, "9".repeat(64));
+        assertThrows(IllegalArgumentException.class,
+            () -> SourceManifest.of("root.tpl", List.of(e1, conflicting)));
+
+        // #29 unambiguous length-prefixed framing distinguishes delimiter-containing path from two entries
+        SourceManifest twoEntries = SourceManifest.of("root.tpl", List.of(e1, e2));
+        SourceManifest craftedSingle = SourceManifest.of("root.tpl", List.of(
+            new SourceManifest.Entry("a.tpl=" + "1".repeat(64) + "\nINCLUDE:b.tpl",
+                SourceManifest.EntryKind.INCLUDE, "2".repeat(64))));
+        assertNotEquals(twoEntries.combinedDigest(), craftedSingle.combinedDigest());
+    }
+
+    @Test
+    void namingPreservesConnectorPrefixAndNormalizesProcessPrefixCaseInsensitively() {
+        // #8 keep connector name when operation has capitalized segment
+        assertEquals("Alpha Checks Run", TplNaming.deriveOperationStepName("alpha", "checks.Run"));
+        assertEquals("Beta Checks Run", TplNaming.deriveOperationStepName("beta", "checks.Run"));
+        assertEquals("Github Observe Ci", TplNaming.deriveOperationStepName("github", "observe.ci"));
+
+        // #9 case-insensitive Process prefix with word boundary, preserving 'processing'
+        assertEquals("validate", TplNaming.normalizeStepToken("Process Validate"));
+        assertEquals("validate", TplNaming.normalizeStepToken("process validate"));
+        assertEquals("validate", TplNaming.normalizeStepToken("ProcessValidate"));
+        assertEquals("processing", TplNaming.normalizeStepToken("processing"));
+        assertEquals("processing", TplNaming.normalizeStepToken("Processing"));
+    }
+
+    @Test
+    void locatorAndDocumentLoaderHandleClasspathAmbiguityAndYamlStreamSniffing() throws Exception {
+        // #31 classpath ambiguity between pipeline.tpl and pipeline.yaml is rejected
+        Path dir = Files.createDirectory(tempDir.resolve("cp-both"));
+        Files.writeString(dir.resolve("pipeline.tpl"), "record A { id: string }\npipeline main: A -> A { .map(f) -> A }");
+        Files.writeString(dir.resolve("pipeline.yaml"), "version: 3\nbasePackage: com.example\nsteps: []\n");
+        try (URLClassLoader loader = new URLClassLoader(new URL[] { dir.toUri().toURL() }, null)) {
+            PipelineYamlConfigLocator locator = new PipelineYamlConfigLocator();
+            assertThrows(IllegalStateException.class, () -> locator.locateResource(loader));
+        }
+
+        // #32 YAML document whose first key starts with a TPL keyword ("use case: x") loads as YAML
+        String yamlDoc = """
+            use case: x
+            basePackage: com.example
+            steps: []
+            """;
+        PipelineYamlDocumentLoader loader = new PipelineYamlDocumentLoader();
+        Object fromStream = loader.load(new ByteArrayInputStream(yamlDoc.getBytes(StandardCharsets.UTF_8)));
+        Object fromReader = loader.load(new StringReader(yamlDoc));
+        assertInstanceOf(Map.class, fromStream);
+        assertEquals("x", ((Map<?, ?>) fromStream).get("use case"));
+        assertEquals("x", ((Map<?, ?>) fromReader).get("use case"));
+    }
+
+    @Test
+    void moduleResolverRejectsStreamIncludesInConstraintsAndBoundaryOptions() {
+        // #7 stream include inside wrapper constraint
+        String inConstraint = """
+            wrap Code = string where pattern = include("./pat.txt")
+            pipeline main: Code -> Code { .map(f) -> Code }
+            """;
+        TplDiagnosticException cErr = assertThrows(TplDiagnosticException.class,
+            () -> TplCompilerFrontend.compileString("stream.tpl", inConstraint));
+        assertTrue(cErr.getMessage().contains("not supported when loading TPL from a stream"), cErr.getMessage());
+
+        // #7 stream include inside pipeline boundary options
+        String inBoundary = """
+            source inbox = object.s3 {}
+            record A { id: string }
+            pipeline main: A -> A {
+              from inbox { note: include("./note.txt") }
+              .map(f) -> A
+            }
+            """;
+        TplDiagnosticException bErr = assertThrows(TplDiagnosticException.class,
+            () -> TplCompilerFrontend.compileString("stream.tpl", inBoundary));
+        assertTrue(bErr.getMessage().contains("not supported when loading TPL from a stream"), bErr.getMessage());
+    }
+
+    @Test
+    void parserHandlesDigitLedImportsWhereCommasNestedListsNullableElementsBoundariesTerminalSignedIntAndDepth() throws Exception {
+        // #10 bare import path with digit-led segment
+        Path importDir = Files.createDirectories(tempDir.resolve("imports/types"));
+        Files.writeString(importDir.resolve("2.tpl"), "record Two { id: string }");
+        Path root = tempDir.resolve("imports/pipeline.tpl");
+        Files.writeString(root, """
+            import ./types/2.tpl
+            pipeline main: Two -> Two { .map(echo) -> Two }
+            """);
+        assertDoesNotThrow(() -> TplCompilerFrontend.compile(root));
+
+        // #11 where constraint comma stops before next record field
+        String whereFields = """
+            record R(x: string where minLength = 1, y: string, z: string where minLength = 1, maxLength = 5, w?: string)
+            pipeline main: R -> R { .map(echo) -> R }
+            """;
+        assertDoesNotThrow(() -> TplCompilerFrontend.compileString("where.tpl", whereFields));
+
+        // #12 deeply nested list<list<...>> fails immediately with TplDiagnosticException (not StackOverflowError)
+        String deepList = "record R { xs: " + "list<".repeat(5000) + "string" + ">".repeat(5000) + " }\n";
+        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("deep-list.tpl", deepList));
+
+        // #13 nullable list element list<string?> rejected
+        assertThrows(TplDiagnosticException.class,
+            () -> TplParser.parse("null-elem.tpl", "record R { tags: list<string?> }"));
+
+        // #14 inverted boundary kinds rejected
+        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("inv1.tpl", """
+            record A { id: string }
+            pipeline main: A -> A {
+              from checkpoint("pub")
+              .map(f) -> A
+            }
+            """));
+        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("inv2.tpl", """
+            record A { id: string }
+            pipeline main: A -> A {
+              .map(f) -> A
+              to subscription("pub")
+            }
+            """));
+
+        // #15 terminal(other) rejects mismatched binding while terminal(a) succeeds
+        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("term.tpl", """
+            record A { id: string }
+            union U = a(A)
+            pipeline main: U -> A {
+              .match {
+                a(x) => terminal(other)
+              }
+            }
+            """));
+
+        // #16 Long.MIN_VALUE parses cleanly; out-of-range throws TplDiagnosticException
+        TplAst.TplFile minLongFile = TplParser.parse("min-long.tpl", """
+            connector c = acme.c@1 { limit: -9223372036854775808 }
+            """);
+        TplAst.IntVal minVal = assertInstanceOf(TplAst.IntVal.class, minLongFile.connectors().get(0).config().get("limit"));
+        assertEquals(Long.MIN_VALUE, minVal.value());
+        assertThrows(TplDiagnosticException.class,
+            () -> TplParser.parse("over-long.tpl", "connector c = acme.c@1 { limit: 9223372036854775808 }"));
+
+        // #17 excessive value nesting rejected with TplDiagnosticException (not StackOverflowError)
+        String deepNesting = "connector c = acme.c@1 { v: " + "[".repeat(300) + "1" + "]".repeat(300) + " }";
+        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("deep-val.tpl", deepNesting));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void lowererEnforcesDuplicateIntegrityTypeChecksReservedKeysPositionalArgsVersionsRepeatedAndAspects() {
+        // #18 duplicate source and publish names rejected
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("dup-src.tpl", """
+            source s = object.s3 {}
+            source s = object.s3 {}
+            record A { id: string }
+            pipeline main: A -> A { .map(f) -> A }
+            """));
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("dup-pub.tpl", """
+            publish p = object.s3 {}
+            publish p = object.s3 {}
+            record A { id: string }
+            pipeline main: A -> A { .map(f) -> A }
+            """));
+
+        // #19 first-stage local .call validates incoming type
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("bad-call-in.tpl", """
+            record A { id: string }
+            record B { id: string }
+            record C { id: string }
+            pipeline child: B -> C { .map(f) -> C }
+            pipeline main: A -> C { .call(child) }
+            """));
+
+        // #20 block alias conflicting with local pipeline rejected
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("alias-clash.tpl", """
+            use block acme/child
+            record A { id: string }
+            pipeline child: A -> A { .map(f) -> A }
+            pipeline main: A -> A { .call(child) }
+            """));
+
+        // #21 reserved step field in extra named args rejected
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("reserved-key.tpl", """
+            record A { id: string }
+            pipeline main: A -> A { .map(Verify, name = "Different") -> A }
+            """));
+
+        // #22 positional args in await transport and call values rejected
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("pos-transport.tpl", """
+            record A { id: string }
+            pipeline main: A -> A {
+              .map(f) -> A .await(via = kafka("events"), correlation = interactionId, timeout = 1h)
+            }
+            """));
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("pos-call.tpl", """
+            connector c = acme.c@1 { policy: custom("raw") }
+            record A { id: string }
+            pipeline main: A -> A { .map(f) -> A }
+            """));
+
+        // #23 terminal arm flow returning wrong type rejected
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("bad-term-out.tpl", """
+            record A { id: string }
+            record Wrong { id: string }
+            record Expected { id: string }
+            union U = a(A)
+            pipeline main: U -> Expected {
+              .match {
+                a => terminal(.map(f) -> Wrong)
+              }
+            }
+            """));
+
+        // #24 .call explicit output annotation contradicting local callee rejected
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("bad-call-out.tpl", """
+            record A { id: string }
+            record C { id: string }
+            record D { id: string }
+            pipeline child: A -> C { .map(f) -> C }
+            pipeline main: A -> D { .call(child) -> D }
+            """));
+
+        // #25 .tap explicit output annotation contradicting input rejected
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("bad-tap-out.tpl", """
+            record A { id: string }
+            record B { id: string }
+            pipeline main: A -> B { .tap(audit) -> B }
+            """));
+
+        // #26 invalid explicit operationVersion rejected (overflow / non-int)
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("bad-ver-overflow.tpl", """
+            connector gh = github.api@1 {}
+            record A { id: string }
+            pipeline main: A -> A { .query(using = "gh", operation = "get", operationVersion = 4294967297) -> A }
+            """));
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("bad-ver-str.tpl", """
+            connector gh = github.api@1 {}
+            record A { id: string }
+            pipeline main: A -> A { .query(using = "gh", operation = "get", operationVersion = "1") -> A }
+            """));
+
+        // #33 duplicate union discriminator rejected
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("dup-union.tpl", """
+            record A { id: string }
+            record B { id: string }
+            union U = ready(A) | ready(B)
+            pipeline main: A -> A { .map(f) -> A }
+            """));
+
+        // #34 optional repeated field keeps presence=OPTIONAL and rejects non-item constraints
+        var compiled = TplCompilerFrontend.compileString("opt-rep.tpl", """
+            record R { tags?: list<string>[1..5] }
+            pipeline main: R -> R { .map(f) -> R }
+            """);
+        Map<String, Object> types = (Map<String, Object>) compiled.document().get("types");
+        Map<String, Object> recR = (Map<String, Object>) types.get("R");
+        List<Map<String, Object>> fields = (List<Map<String, Object>>) recR.get("fields");
+        assertEquals("OPTIONAL", fields.get(0).get("presence"));
+        assertEquals("string", fields.get(0).get("repeated"));
+
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("bad-rep-constraint.tpl", """
+            record R { tags: list<string> where pattern = "[a-z]+" }
+            pipeline main: R -> R { .map(f) -> R }
+            """));
+
+        // #35 boundary on child pipeline rejected
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("child-boundary.tpl", """
+            source inbox = object.s3 {}
+            record A { id: string }
+            pipeline child: A -> A {
+              from inbox
+              .map(f) -> A
+            }
+            pipeline main: A -> A { .call(child) }
+            """));
+
+        // #36 aspect on step that shares normalized name with unattached step in another pipeline rejected
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("aspect-bleed.tpl", """
+            aspect persistence = com.example.PersistencePlugin {}
+            record A { id: string }
+            pipeline child: A -> A {
+              .map(ValidateService) -> A .after(persistence)
+            }
+            pipeline main: A -> A {
+              .map(ValidateService) -> A
+              .call(child)
+            }
+            """));
+    }
+}

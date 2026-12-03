@@ -48,8 +48,16 @@ public class PipelineYamlConfigLocator {
     public PipelineYamlConfigLocator() {
     }
 
+    private static final String TPL_EXACT_FILENAME = "pipeline.tpl";
+
+    private static final List<String> YAML_EXACT_FILENAMES = List.of(
+        "pipeline.yaml",
+        "pipeline.yml",
+        "pipeline-config.yaml"
+    );
+
     private static final List<String> EXACT_FILENAMES = List.of(
-        "pipeline.tpl",
+        TPL_EXACT_FILENAME,
         "pipeline.yaml",
         "pipeline.yml",
         "pipeline-config.yaml"
@@ -97,11 +105,31 @@ public class PipelineYamlConfigLocator {
      */
     public Optional<URL> locateResource(ClassLoader classLoader) {
         Objects.requireNonNull(classLoader, "classLoader must not be null");
-        for (String filename : EXACT_FILENAMES) {
+        URL tplResource = classLoader.getResource(TPL_EXACT_FILENAME);
+        URL firstYamlResource = null;
+        for (String filename : YAML_EXACT_FILENAMES) {
             URL resource = classLoader.getResource(filename);
             if (resource != null) {
-                return Optional.of(resource);
+                firstYamlResource = resource;
+                break;
             }
+        }
+        if (tplResource != null) {
+            if (firstYamlResource != null) {
+                throw new IllegalStateException(
+                    "Multiple pipeline config resources found on classpath (TPL/YAML ambiguity): "
+                        + tplResource + ", " + firstYamlResource);
+            }
+            Optional<URL> canvasYaml = locateCanvasConfig(classLoader);
+            if (canvasYaml.isPresent()) {
+                throw new IllegalStateException(
+                    "Multiple pipeline config resources found on classpath (TPL/YAML ambiguity): "
+                        + tplResource + ", " + canvasYaml.orElseThrow());
+            }
+            return Optional.of(tplResource);
+        }
+        if (firstYamlResource != null) {
+            return Optional.of(firstYamlResource);
         }
         return locateCanvasConfig(classLoader);
     }

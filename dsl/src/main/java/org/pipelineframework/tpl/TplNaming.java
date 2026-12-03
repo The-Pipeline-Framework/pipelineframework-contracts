@@ -65,9 +65,30 @@ public final class TplNaming {
             }
         }
         simple = stripKnownAffixes(simple);
-        List<String> words = splitWords(simple);
+        return formatWords(splitWords(simple), trimmed);
+    }
+
+    /**
+     * Derives a step name for a connector operation such as {@code github} + {@code observe.ci}.
+     * Preserves the connector name even when an operation segment begins with an uppercase letter.
+     *
+     * @param connectorName connector binding name
+     * @param operationName connector operation name
+     * @return canonical derived step name
+     */
+    public static String deriveOperationStepName(String connectorName, String operationName) {
+        Objects.requireNonNull(connectorName, "connectorName must not be null");
+        Objects.requireNonNull(operationName, "operationName must not be null");
+        String combined = connectorName.trim() + " " + operationName.trim();
+        if (combined.isBlank()) {
+            throw new IllegalArgumentException("Connector and operation names must not be blank");
+        }
+        return formatWords(splitWords(combined), combined);
+    }
+
+    private static String formatWords(List<String> words, String fallback) {
         if (words.isEmpty()) {
-            return trimmed;
+            return fallback;
         }
         StringBuilder out = new StringBuilder();
         for (int i = 0; i < words.size(); i++) {
@@ -84,19 +105,6 @@ public final class TplNaming {
     }
 
     /**
-     * Derives a step name for a connector operation such as {@code github} + {@code observe.ci}.
-     *
-     * @param connectorName connector binding name
-     * @param operationName connector operation name
-     * @return canonical derived step name
-     */
-    public static String deriveOperationStepName(String connectorName, String operationName) {
-        Objects.requireNonNull(connectorName, "connectorName must not be null");
-        Objects.requireNonNull(operationName, "operationName must not be null");
-        return deriveStepName(connectorName + "_" + operationName);
-    }
-
-    /**
      * Normalises a step name to a case-insensitive alphanumeric comparison token matching TPF's
      * aspect and branch-planner token normalisation.
      *
@@ -106,11 +114,12 @@ public final class TplNaming {
     public static String normalizeStepToken(String stepName) {
         Objects.requireNonNull(stepName, "stepName must not be null");
         String trimmed = stepName.trim();
-        if (trimmed.startsWith("Process ")) {
-            trimmed = trimmed.substring("Process ".length());
-        } else if (trimmed.startsWith("Process") && trimmed.length() > "Process".length()
-            && Character.isUpperCase(trimmed.charAt("Process".length()))) {
-            trimmed = trimmed.substring("Process".length());
+        if (trimmed.length() > "process".length()
+            && trimmed.regionMatches(true, 0, "process", 0, "process".length())) {
+            char next = trimmed.charAt("process".length());
+            if (!Character.isLetterOrDigit(next) || Character.isUpperCase(next)) {
+                trimmed = trimmed.substring("process".length());
+            }
         }
         StringBuilder sb = new StringBuilder(trimmed.length());
         for (int i = 0; i < trimmed.length(); i++) {

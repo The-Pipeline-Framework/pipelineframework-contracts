@@ -67,6 +67,7 @@ public final class TplModuleResolver {
     private final Deque<Path> stack = new ArrayDeque<>();
     private final List<SourceManifest.Entry> manifestEntries = new ArrayList<>();
     private final Set<String> recordedManifestKeys = new LinkedHashSet<>();
+    private final Map<Path, String> includeSnapshotCache = new LinkedHashMap<>();
 
     private final List<JavaImportDecl> javaImports = new ArrayList<>();
     private final List<ConnectorDecl> connectors = new ArrayList<>();
@@ -368,17 +369,20 @@ public final class TplModuleResolver {
         return switch (expr) {
             case IncludeVal inc -> {
                 Path target = resolveSafeRelativePath(baseDir, inc.relativePath(), inc.span(), "include");
-                if (!Files.isRegularFile(target)) {
-                    throw new TplDiagnosticException(inc.span(), "Included asset not found: " + target);
+                String content = includeSnapshotCache.get(target);
+                if (content == null) {
+                    if (!Files.isRegularFile(target)) {
+                        throw new TplDiagnosticException(inc.span(), "Included asset not found: " + target);
+                    }
+                    try {
+                        content = Files.readString(target, StandardCharsets.UTF_8);
+                    } catch (IOException e) {
+                        throw new TplDiagnosticException(inc.span(),
+                            "Failed to read included asset '" + target + "': " + e.getMessage(), e);
+                    }
+                    includeSnapshotCache.put(target, content);
+                    recordManifestEntry(relativize(target), SourceManifest.EntryKind.INCLUDE, SourceManifest.sha256Hex(content));
                 }
-                String content;
-                try {
-                    content = Files.readString(target, StandardCharsets.UTF_8);
-                } catch (IOException e) {
-                    throw new TplDiagnosticException(inc.span(),
-                        "Failed to read included asset '" + target + "': " + e.getMessage(), e);
-                }
-                recordManifestEntry(relativize(target), SourceManifest.EntryKind.INCLUDE, SourceManifest.sha256Hex(content));
                 yield new StringVal(content, inc.span());
             }
             case ListVal list -> new ListVal(
@@ -403,13 +407,24 @@ public final class TplModuleResolver {
     }
 
     private static TplFile rejectIncludes(TplFile file) {
-        // Walk values to catch any IncludeVal in stream-only mode
+        // Walk every value position matching resolveFileIncludes so stream-only mode fails with a clear diagnostic
         file.connectors().forEach(c -> rejectIncludesInMap(c.config()));
         file.sources().forEach(s -> rejectIncludesInMap(s.config()));
         file.publishes().forEach(p -> rejectIncludesInMap(p.config()));
         file.aspects().forEach(a -> rejectIncludesInMap(a.config()));
         file.blockUses().forEach(b -> rejectIncludesInMap(b.bindings()));
-        file.pipelines().forEach(p -> rejectIncludesInFlow(p.flow()));
+        file.types().forEach(t -> {
+            if (t instanceof RecordDecl r) {
+                r.fields().forEach(f -> rejectIncludesInMap(f.constraints()));
+            } else if (t instanceof WrapDecl w) {
+                rejectIncludesInMap(w.constraints());
+            }
+        });
+        file.pipelines().forEach(p -> {
+            p.inputBoundary().ifPresent(b -> rejectIncludesInMap(b.options()));
+            p.outputBoundary().ifPresent(b -> rejectIncludesInMap(b.options()));
+            rejectIncludesInFlow(p.flow());
+        });
         return file;
     }
 

@@ -45,6 +45,9 @@ public record SourceSpan(
         if (startLine < 1 || startColumn < 1) {
             throw new IllegalArgumentException("startLine and startColumn must be >= 1");
         }
+        if (endColumn < 1) {
+            throw new IllegalArgumentException("endColumn must be >= 1");
+        }
         if (endLine < startLine || (endLine == startLine && endColumn < startColumn)) {
             throw new IllegalArgumentException("end coordinates must not precede start coordinates");
         }
