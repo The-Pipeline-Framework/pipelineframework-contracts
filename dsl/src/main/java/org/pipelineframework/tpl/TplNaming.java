@@ -131,6 +131,48 @@ public final class TplNaming {
     }
 
     /**
+     * Returns candidate Java simple service class names for an authored {@code <verb> <InputType>}
+     * step (with inferred {@code outputType}), ordered from most specific to most general.
+     *
+     * <p>Covers both historical TPF {@code Process<Verb><Type>Service} names and modern austere
+     * names without {@code Process} prefix or {@code Service} suffix (e.g.
+     * {@code NormalizeGraphQlResponseService}, {@code CreateRecordUnapprovedPaymentOutput},
+     * {@code CreateRecord}).
+     *
+     * @param verb authored step verb
+     * @param inputTypeName canonical input type name
+     * @param outputTypeName canonical output type name
+     * @return ordered deduplicated candidate simple class names
+     */
+    public static List<String> candidateServiceClassNames(String verb, String inputTypeName, String outputTypeName) {
+        Objects.requireNonNull(verb, "verb must not be null");
+        Objects.requireNonNull(inputTypeName, "inputTypeName must not be null");
+        Objects.requireNonNull(outputTypeName, "outputTypeName must not be null");
+        String pascalVerb = toPascalCase(verb);
+        String inSimple = toPascalCase(extractSimpleTypeName(inputTypeName));
+        String outSimple = toPascalCase(extractSimpleTypeName(outputTypeName));
+        boolean isProcess = "process".equalsIgnoreCase(verb.trim());
+
+        java.util.LinkedHashSet<String> candidates = new java.util.LinkedHashSet<>();
+        candidates.add(conventionalServiceClassName(verb, inputTypeName));
+        if (!isProcess) {
+            candidates.add(pascalVerb.endsWith(inSimple) ? pascalVerb + "Service" : pascalVerb + inSimple + "Service");
+        }
+        candidates.add(conventionalServiceClassName(verb, outputTypeName));
+        if (!isProcess) {
+            candidates.add(pascalVerb.endsWith(outSimple) ? pascalVerb + "Service" : pascalVerb + outSimple + "Service");
+        }
+        candidates.add(verbOnlyServiceClassName(verb));
+        if (!isProcess) {
+            candidates.add(pascalVerb + "Service");
+            candidates.add(pascalVerb.endsWith(inSimple) ? pascalVerb : pascalVerb + inSimple);
+            candidates.add(pascalVerb.endsWith(outSimple) ? pascalVerb : pascalVerb + outSimple);
+            candidates.add(pascalVerb);
+        }
+        return List.copyOf(candidates);
+    }
+
+    /**
      * Derives a step name for a connector operation such as {@code github} + {@code observe.ci}.
      *
      * @param connectorName connector binding name

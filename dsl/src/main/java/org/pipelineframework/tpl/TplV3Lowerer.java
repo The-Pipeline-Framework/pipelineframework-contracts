@@ -802,21 +802,13 @@ public final class TplV3Lowerer {
             effectiveInStreaming = declaredIn.streaming();
         }
 
-        String stepName = resolveStepName(step, declaredInType);
-        if (!seenStepNames.add(stepName)) {
-            throw new TplDiagnosticException(step.span(),
-                "Duplicate step name '" + stepName + "' in pipeline '" + enclosingPipeline.name()
-                    + "'; add an explicit 'as \"...\"' display name to disambiguate");
-        }
-        spans.step(enclosingPipeline.name(), stepName, step.span());
-        loweredSteps.add(new PipelineStepRecord(
-            enclosingPipeline.name(), stepName, TplNaming.normalizeStepToken(stepName)));
+        String provisionalName = resolveStepName(step, declaredInType);
 
         boolean sideEffect = booleanParam(step.params(), "sideEffect");
         boolean explicitStreamingOp = booleanParam(step.params(), "streaming");
         if (sideEffect && explicitStreamingOp) {
             throw new TplDiagnosticException(step.span(),
-                "Step '" + stepName + "' cannot set both sideEffect = true and streaming = true");
+                "Step '" + provisionalName + "' cannot set both sideEffect = true and streaming = true");
         }
 
         boolean unwrapUnionAcceptForDynamic = step.kind() == StepKind.DYNAMIC && acceptHint.isPresent();
@@ -826,13 +818,31 @@ public final class TplV3Lowerer {
         String effectiveJavaInputLogical = acceptHint.map(UnionAcceptHint::acceptedVariantType).orElse(declaredInType);
 
         if (step.kind() == StepKind.PIPELINE) {
-            validatePipelineCallInput(enclosingPipeline, step, stepName, declaredInType, effectiveInStreaming);
+            validatePipelineCallInput(enclosingPipeline, step, provisionalName, declaredInType, effectiveInStreaming);
         }
 
         FlowState resolvedOut = resolveStepOutputState(
-            enclosingPipeline, step, stepName, declaredInType, effectiveInStreaming, sideEffect, nextExpected);
+            enclosingPipeline, step, provisionalName, declaredInType, effectiveInStreaming, sideEffect, nextExpected);
         String outputTypeName = resolvedOut.typeName();
         boolean outStreaming = resolvedOut.streaming();
+
+        Optional<String> resolvedJavaService = step.kind() == StepKind.STEP
+            ? resolveStepServiceClass(step, declaredInType, outputTypeName)
+            : Optional.empty();
+        String stepName = step.explicitName().isEmpty()
+            && step.kind() == StepKind.STEP
+            && step.usingTarget().isEmpty()
+            && resolvedJavaService.isPresent()
+            ? TplNaming.deriveStepName(resolvedJavaService.orElseThrow())
+            : provisionalName;
+        if (!seenStepNames.add(stepName)) {
+            throw new TplDiagnosticException(step.span(),
+                "Duplicate step name '" + stepName + "' in pipeline '" + enclosingPipeline.name()
+                    + "'; add an explicit 'as \"...\"' display name to disambiguate");
+        }
+        spans.step(enclosingPipeline.name(), stepName, step.span());
+        loweredSteps.add(new PipelineStepRecord(
+            enclosingPipeline.name(), stepName, TplNaming.normalizeStepToken(stepName)));
 
         String cardinality = deduceCardinality(
             step, stepName, effectiveInStreaming, outStreaming, sideEffect, explicitStreamingOp);
@@ -841,10 +851,7 @@ public final class TplV3Lowerer {
         map.put("name", stepName);
 
         switch (step.kind()) {
-            case STEP -> {
-                Optional<String> javaService = resolveStepServiceClass(step, declaredInType, outputTypeName);
-                javaService.ifPresent(svc -> map.put("service", svc));
-            }
+            case STEP -> resolvedJavaService.ifPresent(svc -> map.put("service", svc));
             case QUERY -> {
                 map.put("kind", "query");
                 populateConnectorOperation(step, map);
@@ -1106,21 +1113,16 @@ public final class TplV3Lowerer {
             return Optional.empty();
         }
 
-        // Conventional TPF Java service resolution: Process<Verb><Type>Service
-        String convClass = TplNaming.conventionalServiceClassName(step.verb(), inputType);
-        if (explicitJavaBindings.containsKey(convClass)) {
-            return Optional.of(explicitJavaBindings.get(convClass));
-        }
-        String verbOnlyClass = TplNaming.verbOnlyServiceClassName(step.verb());
-        if (explicitJavaBindings.containsKey(verbOnlyClass)) {
-            return Optional.of(explicitJavaBindings.get(verbOnlyClass));
-        }
-        String plainService = TplNaming.toPascalCase(step.verb()) + "Service";
-        if (explicitJavaBindings.containsKey(plainService)) {
-            return Optional.of(explicitJavaBindings.get(plainService));
+        for (String candidate : TplNaming.candidateServiceClassNames(step.verb(), inputType, outputType)) {
+            if (!typesByName.containsKey(candidate)
+                && !protocolTypeAliases.containsKey(candidate)
+                && explicitJavaBindings.containsKey(candidate)) {
+                return Optional.of(explicitJavaBindings.get(candidate));
+            }
         }
 
         // If the program uses Java type bindings, emit conventional Java service class
+        String convClass = TplNaming.conventionalServiceClassName(step.verb(), inputType);
         boolean javaMode = javaTypeByCanonicalName.containsKey(inputType)
             || javaTypeByCanonicalName.containsKey(outputType);
         if (javaMode) {
