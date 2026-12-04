@@ -48,7 +48,16 @@ public class PipelineYamlConfigLocator {
     public PipelineYamlConfigLocator() {
     }
 
+    private static final String TPL_EXACT_FILENAME = "pipeline.tpl";
+
+    private static final List<String> YAML_EXACT_FILENAMES = List.of(
+        "pipeline.yaml",
+        "pipeline.yml",
+        "pipeline-config.yaml"
+    );
+
     private static final List<String> EXACT_FILENAMES = List.of(
+        TPL_EXACT_FILENAME,
         "pipeline.yaml",
         "pipeline.yml",
         "pipeline-config.yaml"
@@ -96,11 +105,31 @@ public class PipelineYamlConfigLocator {
      */
     public Optional<URL> locateResource(ClassLoader classLoader) {
         Objects.requireNonNull(classLoader, "classLoader must not be null");
-        for (String filename : EXACT_FILENAMES) {
+        URL tplResource = classLoader.getResource(TPL_EXACT_FILENAME);
+        URL firstYamlResource = null;
+        for (String filename : YAML_EXACT_FILENAMES) {
             URL resource = classLoader.getResource(filename);
             if (resource != null) {
-                return Optional.of(resource);
+                firstYamlResource = resource;
+                break;
             }
+        }
+        if (tplResource != null) {
+            if (firstYamlResource != null) {
+                throw new IllegalStateException(
+                    "Multiple pipeline config resources found on classpath (TPL/YAML ambiguity): "
+                        + tplResource + ", " + firstYamlResource);
+            }
+            Optional<URL> canvasYaml = locateCanvasConfig(classLoader);
+            if (canvasYaml.isPresent()) {
+                throw new IllegalStateException(
+                    "Multiple pipeline config resources found on classpath (TPL/YAML ambiguity): "
+                        + tplResource + ", " + canvasYaml.orElseThrow());
+            }
+            return Optional.of(tplResource);
+        }
+        if (firstYamlResource != null) {
+            return Optional.of(firstYamlResource);
         }
         return locateCanvasConfig(classLoader);
     }
@@ -190,11 +219,38 @@ public class PipelineYamlConfigLocator {
             }
             return matches.stream()
                 .distinct()
+                .filter(url -> isVisibleToClassLoader(classLoader, url))
                 .sorted(Comparator.comparing(URL::toExternalForm))
                 .findFirst();
         } catch (IOException | URISyntaxException e) {
             throw new IllegalStateException("Failed to scan classpath for pipeline config", e);
         }
+    }
+
+    private boolean isVisibleToClassLoader(ClassLoader classLoader, URL url) {
+        return extractRootResourceName(url)
+            .filter(name -> !name.isBlank())
+            .map(name -> classLoader.getResource(name) != null)
+            .orElse(false);
+    }
+
+    private Optional<String> extractRootResourceName(URL url) {
+        String external = url.toExternalForm();
+        if ("jar".equals(url.getProtocol())) {
+            int sep = external.indexOf("!/");
+            return sep >= 0 && sep + 2 < external.length()
+                ? Optional.of(external.substring(sep + 2))
+                : Optional.empty();
+        }
+        if ("file".equals(url.getProtocol())) {
+            try {
+                Path fileName = Path.of(url.toURI()).getFileName();
+                return fileName != null ? Optional.of(fileName.toString()) : Optional.empty();
+            } catch (URISyntaxException e) {
+                return Optional.empty();
+            }
+        }
+        return Optional.empty();
     }
 
     private Stream<URL> classLoaderUrls(ClassLoader classLoader) {
