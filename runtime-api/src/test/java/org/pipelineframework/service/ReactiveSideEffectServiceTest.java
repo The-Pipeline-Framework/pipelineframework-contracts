@@ -25,21 +25,44 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ReactiveSideEffectServiceTest {
 
     @Test
-    void defaultsStreamExecutionToFalseAndConcatenatesSingleItemCalls() {
+    void baseSideEffectServiceConcatenatesSingleItemCallsWithoutStreamInterface() {
         List<String> observed = new ArrayList<>();
         ReactiveSideEffectService<String> service = item -> {
             observed.add(item);
             return Uni.createFrom().item(item);
         };
 
-        assertFalse(service.supportsStreamExecution());
+        assertFalse(service instanceof ReactiveStreamSideEffectService<?>);
         List<String> emitted = service.process(Multi.createFrom().items("a", "b", "c"))
             .collect().asList().await().indefinitely();
         assertEquals(List.of("a", "b", "c"), emitted);
         assertEquals(List.of("a", "b", "c"), observed);
+    }
+
+    @Test
+    void streamSideEffectServiceDefaultsSupportsStreamExecutionToTrue() {
+        List<String> observed = new ArrayList<>();
+        ReactiveStreamSideEffectService<String> streamService = new ReactiveStreamSideEffectService<>() {
+            @Override
+            public Uni<String> process(String input) {
+                return Uni.createFrom().item(input);
+            }
+
+            @Override
+            public Multi<String> process(Multi<String> input) {
+                return input.onItem().invoke(observed::add);
+            }
+        };
+
+        assertTrue(streamService.supportsStreamExecution());
+        List<String> emitted = streamService.process(Multi.createFrom().items("x", "y"))
+            .collect().asList().await().indefinitely();
+        assertEquals(List.of("x", "y"), emitted);
+        assertEquals(List.of("x", "y"), observed);
     }
 }
