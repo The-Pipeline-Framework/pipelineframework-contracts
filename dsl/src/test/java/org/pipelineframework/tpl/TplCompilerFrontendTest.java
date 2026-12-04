@@ -1115,4 +1115,54 @@ class TplCompilerFrontendTest {
             () -> TplCompilerFrontend.compileString("bad-payload.tpl", "payload bad = stream files ()\n"));
         assertTrue(dirEx.getMessage().contains("'upload' or 'download'"), dirEx.getMessage());
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void infersVerbBasedJavaServicesWithoutUsingOrRedundantAsClauses() {
+        String tpl = """
+            module com.acme.clean
+            app "Clean Steps" via local on compute
+
+            java com.acme.clean.service
+              bind NormalizeGraphQlResponseService
+              bind CreateRecordUnapprovedPaymentOutput
+              bind ValidateCitationsService
+              bind CreateRecord
+              bind ProcessFinalizePaymentOutputService
+
+            java com.acme.clean.domain
+              record GraphQlResponse
+                body: string
+              record UnapprovedPaymentStatus
+                code: int64
+              record UnapprovedPaymentOutput
+                code: int64
+              record AnswerCandidate
+                text: string
+              record PaymentOutputBranch
+                code: int64
+              record PaymentOutput
+                code: int64
+
+            pipeline of PaymentOutput: main
+              normalize GraphQlResponse
+              createRecord UnapprovedPaymentStatus
+              validateCitations UnapprovedPaymentOutput
+              createRecord AnswerCandidate
+              finalize PaymentOutputBranch
+            """;
+        TplCompilationResult res = TplCompilerFrontend.compileString("clean.tpl", tpl);
+        List<Map<String, Object>> steps = (List<Map<String, Object>>) res.document().get("steps");
+        assertEquals(5, steps.size());
+        assertEquals("com.acme.clean.service.NormalizeGraphQlResponseService", steps.get(0).get("service"));
+        assertEquals("Normalize Graph Ql Response", steps.get(0).get("name"));
+        assertEquals("com.acme.clean.service.CreateRecordUnapprovedPaymentOutput", steps.get(1).get("service"));
+        assertEquals("Create Record Unapproved Payment Output", steps.get(1).get("name"));
+        assertEquals("com.acme.clean.service.ValidateCitationsService", steps.get(2).get("service"));
+        assertEquals("Validate Citations", steps.get(2).get("name"));
+        assertEquals("com.acme.clean.service.CreateRecord", steps.get(3).get("service"));
+        assertEquals("Create Record", steps.get(3).get("name"));
+        assertEquals("com.acme.clean.service.ProcessFinalizePaymentOutputService", steps.get(4).get("service"));
+        assertEquals("Finalize Payment Output", steps.get(4).get("name"));
+    }
 }
