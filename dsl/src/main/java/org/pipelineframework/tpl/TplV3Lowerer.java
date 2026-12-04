@@ -652,7 +652,7 @@ public final class TplV3Lowerer {
                 ? expectedExit
                 : stageInputFlowState(stages.get(i + 1));
             boolean terminalExit = insideTerminalArm && isLast;
-            boolean allowPerItem = perItemStreamContext && i == 0;
+            boolean allowPerItem = perItemStreamContext;
 
             if (stage instanceof StepStage step) {
                 boolean isTailRecurse = insideTerminalArm && isLast && isSelfRecursion(step);
@@ -1385,6 +1385,12 @@ public final class TplV3Lowerer {
                     "Recursive step '" + stepName + "' in pipeline '" + enclosingPipeline.name()
                         + "' expects input '" + expectedIn + "', but incoming flow type is '" + actualInType + "'");
             }
+            if (expectedSelfIn.streaming() != actualInStreaming) {
+                throw new TplDiagnosticException(step.span(),
+                    "Recursive step '" + stepName + "' in pipeline '" + enclosingPipeline.name()
+                        + "' expects " + (expectedSelfIn.streaming() ? "streaming ('*')" : "non-streaming")
+                        + " input, but incoming flow is " + (actualInStreaming ? "streaming ('*')" : "non-streaming"));
+            }
             return;
         }
         if (blockAliasToQualifiedId.containsKey(rawRef) || rawRef.contains("/")) {
@@ -1721,6 +1727,10 @@ public final class TplV3Lowerer {
             for (var e : call.namedArgs().entrySet()) {
                 if ("group".equals(e.getKey())) {
                     transport.put("consumer", Map.of("group", lowerValue(e.getValue())));
+                } else if ("type".equals(e.getKey())) {
+                    throw new TplDiagnosticException(e.getValue().span(),
+                        "Await transport '" + call.callee()
+                            + "(...)' must not set 'type'; the call name selects the transport");
                 } else {
                     transport.put(e.getKey(), lowerValue(e.getValue()));
                 }
@@ -1888,20 +1898,37 @@ public final class TplV3Lowerer {
                             true,
                             inState.streaming(),
                             insideParallelArm);
-                        if (termEnd != null
-                            && !termEnd.typeName().equals(enclosingOutput)
-                            && !isVariantOfUnion(termEnd.typeName(), enclosingOutput)) {
+                        if (termEnd != null) {
+                            if (!termEnd.typeName().equals(enclosingOutput)
+                                && !isVariantOfUnion(termEnd.typeName(), enclosingOutput)) {
+                                throw new TplDiagnosticException(arm.span(),
+                                    "Terminal match arm '" + arm.variantName() + "' produces '" + termEnd.typeName()
+                                        + "', which does not match enclosing pipeline '" + enclosingPipeline.name()
+                                        + "' output '" + enclosingOutput + "'");
+                            }
+                            if (termEnd.streaming() != encOutRef.streaming()) {
+                                throw new TplDiagnosticException(arm.span(),
+                                    "Terminal match arm '" + arm.variantName() + "' produces "
+                                        + (termEnd.streaming() ? "streaming ('*')" : "non-streaming")
+                                        + " shape, which does not match enclosing pipeline '" + enclosingPipeline.name()
+                                        + "' output '" + enclosingOutput + (encOutRef.streaming() ? "*" : "") + "'");
+                            }
+                        }
+                    } else {
+                        if (!variantPayloadType.equals(enclosingOutput)
+                            && !isVariantOfUnion(variantPayloadType, enclosingOutput)) {
                             throw new TplDiagnosticException(arm.span(),
-                                "Terminal match arm '" + arm.variantName() + "' produces '" + termEnd.typeName()
+                                "Terminal pass-through arm '" + arm.variantName() + "' yields '" + variantPayloadType
                                     + "', which does not match enclosing pipeline '" + enclosingPipeline.name()
                                     + "' output '" + enclosingOutput + "'");
                         }
-                    } else if (!variantPayloadType.equals(enclosingOutput)
-                        && !isVariantOfUnion(variantPayloadType, enclosingOutput)) {
-                        throw new TplDiagnosticException(arm.span(),
-                            "Terminal pass-through arm '" + arm.variantName() + "' yields '" + variantPayloadType
-                                + "', which does not match enclosing pipeline '" + enclosingPipeline.name()
-                                + "' output '" + enclosingOutput + "'");
+                        if (inState.streaming() != encOutRef.streaming()) {
+                            throw new TplDiagnosticException(arm.span(),
+                                "Terminal pass-through arm '" + arm.variantName() + "' yields "
+                                    + (inState.streaming() ? "streaming ('*')" : "non-streaming")
+                                    + " shape, which does not match enclosing pipeline '" + enclosingPipeline.name()
+                                    + "' output '" + enclosingOutput + (encOutRef.streaming() ? "*" : "") + "'");
+                        }
                     }
                 }
                 case FlowArm flowArm -> {
@@ -2091,15 +2118,14 @@ public final class TplV3Lowerer {
         for (PluginAttachment att : pluginAttachments) {
             String attToken = TplNaming.normalizeStepToken(att.stepName());
             for (PipelineStepRecord candidate : loweredSteps) {
-                if (candidate.scopeId().equals(att.scopeId())
-                    || !candidate.normalizedToken().equals(attToken)) {
+                if (!candidate.normalizedToken().equals(attToken)) {
                     continue;
                 }
                 boolean alsoAttached = pluginAttachments.stream().anyMatch(other ->
                     other.ingress() == att.ingress()
                         && other.pluginName().equals(att.pluginName())
                         && other.scopeId().equals(candidate.scopeId())
-                        && TplNaming.normalizeStepToken(other.stepName()).equals(attToken));
+                        && other.stepName().equals(candidate.stepName()));
                 if (!alsoAttached) {
                     throw new TplDiagnosticException(att.span(),
                         "Plugin 'and " + att.pluginName()

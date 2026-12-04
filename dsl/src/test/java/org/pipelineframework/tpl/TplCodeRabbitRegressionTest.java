@@ -465,11 +465,13 @@ class TplCodeRabbitRegressionTest {
         // 6. Deeply nested match rejected with TplDiagnosticException (not StackOverflowError)
         StringBuilder deepMatch = new StringBuilder("pipeline of A: main\n");
         for (int i = 0; i < 160; i++) {
-            deepMatch.append("  ".repeat(i + 1)).append("match U\n");
-            deepMatch.append("  ".repeat(i + 2)).append("a:\n");
+            deepMatch.append("  ".repeat(2 * i + 1)).append("match U\n");
+            deepMatch.append("  ".repeat(2 * i + 2)).append("a:\n");
         }
-        deepMatch.append("  ".repeat(162)).append("echo A\n");
-        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("deep-match.tpl", deepMatch.toString()));
+        deepMatch.append("  ".repeat(321)).append("echo A\n");
+        TplDiagnosticException deepEx = assertThrows(TplDiagnosticException.class,
+            () -> TplParser.parse("deep-match.tpl", deepMatch.toString()));
+        assertTrue(deepEx.getMessage().contains("Nested match exceeds maximum supported depth"), deepEx.getMessage());
 
         // 7. Escape backslash followed by physical LF reports valid 1-based column
         TplDiagnosticException lfEsc = assertThrows(TplDiagnosticException.class,
@@ -630,5 +632,216 @@ class TplCodeRabbitRegressionTest {
         assertEquals(1, ghCfg.get("limit"));
         assertInstanceOf(Long.class, ghCfg.get("bigLimit"));
         assertEquals(2147483648L, ghCfg.get("bigLimit"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void roundFourCodeRabbitRegressions(@TempDir Path tempDir) throws Exception {
+        PipelineYamlDocumentLoader loader = new PipelineYamlDocumentLoader();
+
+        // CR #1: Custom classloader exposing only pipeline.tpl is not blocked by invisible canvas configs
+        Path tplOnlyFile = tempDir.resolve("pipeline.tpl");
+        Files.writeString(tplOnlyFile, "record A\n  id: string\npipeline of A: main\n  echo A\n");
+        java.net.URL tplUrl = tplOnlyFile.toUri().toURL();
+        ClassLoader isolatedLoader = new ClassLoader(null) {
+            @Override
+            public java.net.URL getResource(String name) {
+                return "pipeline.tpl".equals(name) ? tplUrl : null;
+            }
+        };
+        assertEquals(java.util.Optional.of(tplUrl),
+            new org.pipelineframework.config.pipeline.PipelineYamlConfigLocator().locateResource(isolatedLoader));
+
+        // CR #2: '//' inside a YAML plain key stays YAML
+        String yamlUrlKey = "source https://example.org: x\n";
+        assertEquals("x", ((Map<?, ?>) loader.load(new StringReader(yamlUrlKey))).get("source https://example.org"));
+
+        // CR #3: Consecutive block comments before code or newline
+        var blockComments = TplCompilerFrontend.compileString("block-comments.tpl", """
+            /* a */ /* b */
+            record A
+              id: string
+            pipeline of A: main
+              /* c */ /* d */ echo A
+            """);
+        assertEquals(1, ((List<?>) blockComments.document().get("steps")).size());
+
+        // CR #4: Millisecond accumulation converts to seconds without overflowing intermediate ms sum
+        SourceSpan span = SourceSpan.point("dur.tpl", 1, 1);
+        assertEquals("PT9223372036854775.808S", TplLexer.parseDurationToIso("9223372036854775807ms1ms", span));
+
+        // CR #5: Standalone CR and CRLF line coordinate tracking
+        List<TplToken> crTokens = TplLexer.tokenize("cr.tpl", "record A\r  id: string\r");
+        TplToken idCr = crTokens.stream().filter(t -> "id".equals(t.text())).findFirst().orElseThrow();
+        assertEquals(2, idCr.span().startLine());
+        assertEquals(3, idCr.span().startColumn());
+
+        List<TplToken> crlfTokens = TplLexer.tokenize("crlf.tpl", "record A\r\n  id: string\r\n");
+        TplToken idCrlf = crlfTokens.stream().filter(t -> "id".equals(t.text())).findFirst().orElseThrow();
+        assertEquals(2, idCrlf.span().startLine());
+        assertEquals(3, idCrlf.span().startColumn());
+
+        // CR #6: Acyclic import chain deeper than 64 rejected with TplDiagnosticException
+        Path deepDir = Files.createDirectories(tempDir.resolve("deep-imports"));
+        for (int i = 0; i <= 65; i++) {
+            String body = i < 65
+                ? "import ./m" + (i + 1) + ".tpl\n"
+                : "record Leaf\n  id: string\npipeline of Leaf: main\n  echo Leaf\n";
+            Files.writeString(deepDir.resolve("m" + i + ".tpl"), body);
+        }
+        TplDiagnosticException depthEx = assertThrows(TplDiagnosticException.class,
+            () -> TplCompilerFrontend.compile(deepDir.resolve("m0.tpl")));
+        assertTrue(depthEx.getMessage().contains("maximum supported depth"), depthEx.getMessage());
+
+        // CR #7: Invalid filesystem path (NUL char) wrapped in TplDiagnosticException at span
+        Path nulDir = Files.createDirectories(tempDir.resolve("nul-path"));
+        Path nulRoot = nulDir.resolve("root.tpl");
+        Files.writeString(nulRoot, "import \"bad\\u0000.tpl\"\nrecord A\n  id: string\npipeline of A: main\n  echo A\n");
+        TplDiagnosticException nulEx = assertThrows(TplDiagnosticException.class,
+            () -> TplCompilerFrontend.compile(nulRoot));
+        assertTrue(nulEx.getMessage().contains("Invalid relative import path"), nulEx.getMessage());
+
+        // CR #8: Literal backslash in path segment rejected on Unix to prevent manifest collisions
+        if (java.io.File.separatorChar == '/') {
+            Path bsDir = Files.createDirectories(tempDir.resolve("bs-path"));
+            Path bsRoot = bsDir.resolve("root.tpl");
+            Files.writeString(bsRoot, """
+                connector gh = github.api@1 (prompt = include("a\\\\b.txt"))
+                record A
+                  id: string
+                pipeline of A: main
+                  echo A
+                """);
+            TplDiagnosticException bsEx = assertThrows(TplDiagnosticException.class,
+                () -> TplCompilerFrontend.compile(bsRoot));
+            assertTrue(bsEx.getMessage().contains("backslashes"), bsEx.getMessage());
+        }
+
+        // CR #9: Stacked service/reactive suffixes normalize consistently
+        assertEquals("validateorder", TplNaming.normalizeStepToken("ProcessValidateOrderServiceReactive"));
+        assertEquals("validateorder", TplNaming.normalizeStepToken("ProcessValidateOrderReactiveService"));
+        assertEquals("validateorder", TplNaming.normalizeStepToken("Validate Order"));
+
+        // CR #10: Quoted import enforces .tpl suffix
+        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("bad-quote-imp.tpl", """
+            import "helper.txt"
+            record A
+              id: string
+            pipeline of A: main
+              echo A
+            """));
+
+        // CR #11: Block capability binding rejects structural overwrite & alias duplicates
+        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("bad-bind-kind.tpl", """
+            use block acme/mod
+              bind x to command store (kind = "query")
+            record A
+              id: string
+            pipeline of A: main
+              echo A
+            """));
+        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("bad-bind-alias.tpl", """
+            use block acme/mod
+              bind x to command store (id = GenA, commandIdGenerator = GenB)
+            record A
+              id: string
+            pipeline of A: main
+              echo A
+            """));
+
+        // CR #12: Kebab-case names starting with subscription/checkpoint parsed as object boundaries
+        var kebabBounds = TplCompilerFrontend.compileString("kebab-bounds.tpl", """
+            source subscription-archive = object.s3 (bucket = "in")
+            publish checkpoint-archive = object.s3 (bucket = "out")
+            record A
+              id: string
+            pipeline of A: main
+              from subscription-archive
+              echo A
+              to checkpoint-archive
+            """);
+        assertNotNull(kebabBounds.document().get("input"));
+        assertNotNull(kebabBounds.document().get("output"));
+
+        // CR #13: Duplicate boundary options across parameter groups rejected
+        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("dup-bound-opt.tpl", """
+            record A
+              id: string
+            pipeline of A: main
+              echo A
+              to checkpoint done (idempotencyKeyFields = ["id"]) (idempotencyKeyFields = ["other"])
+            """));
+
+        // CR #14: Duplicate await modifier rejected
+        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("dup-await.tpl", """
+            record A
+              id: string
+            pipeline of A: main
+              echo A
+                await A (timeout = 1h, transport = webhook)
+                await A (timeout = 2h, transport = webhook)
+            """));
+
+        // CR #15: Multi-step scalar chain inside a streaming match arm accepted
+        var multiStepStreamArm = TplCompilerFrontend.compileString("stream-arm-chain.tpl", """
+            record A
+              id: string
+            record B
+              id: string
+            record Out
+              id: string
+            union U
+              a: A
+            pipeline of Out*: main
+              match U*
+                a:
+                  first A
+                  second B
+            """);
+        assertEquals(2, ((List<?>) multiStepStreamArm.document().get("steps")).size());
+
+        // CR #16: Recursive call stream shape validated
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("bad-recurse-stream.tpl", """
+            record A
+              id: string
+            pipeline of A: main
+              reduce A*
+              pipeline A using self
+            """));
+
+        // CR #17: Await transport rejects named 'type' argument
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("bad-await-type.tpl", """
+            record A
+              id: string
+            pipeline of A: main
+              echo A
+                await A (timeout = 1h, transport = kafka(type = "interaction-api"))
+            """));
+
+        // CR #18: Terminal match arm stream shape checked against enclosing pipeline output
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("bad-term-stream.tpl", """
+            record A
+              id: string
+            record Out
+              id: string
+            union U
+              a: A
+            pipeline of Out: help
+              echo A
+            pipeline of Out*: main
+              match U
+                a: terminal
+                  pipeline A using help
+            """));
+
+        // CR #19: Same-pipeline steps with colliding normalized names cannot silently share a plugin
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("same-pipe-plugin-coll.tpl", """
+            plugin persist = org.example.PersistPlugin
+            record Order
+              id: string
+            pipeline of Order: main
+              validate Order and persist
+              check Order as "Process Validate Order Service"
+            """));
     }
 }

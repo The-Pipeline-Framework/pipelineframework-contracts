@@ -219,11 +219,38 @@ public class PipelineYamlConfigLocator {
             }
             return matches.stream()
                 .distinct()
+                .filter(url -> isVisibleToClassLoader(classLoader, url))
                 .sorted(Comparator.comparing(URL::toExternalForm))
                 .findFirst();
         } catch (IOException | URISyntaxException e) {
             throw new IllegalStateException("Failed to scan classpath for pipeline config", e);
         }
+    }
+
+    private boolean isVisibleToClassLoader(ClassLoader classLoader, URL url) {
+        return extractRootResourceName(url)
+            .filter(name -> !name.isBlank())
+            .map(name -> classLoader.getResource(name) != null)
+            .orElse(false);
+    }
+
+    private Optional<String> extractRootResourceName(URL url) {
+        String external = url.toExternalForm();
+        if ("jar".equals(url.getProtocol())) {
+            int sep = external.indexOf("!/");
+            return sep >= 0 && sep + 2 < external.length()
+                ? Optional.of(external.substring(sep + 2))
+                : Optional.empty();
+        }
+        if ("file".equals(url.getProtocol())) {
+            try {
+                Path fileName = Path.of(url.toURI()).getFileName();
+                return fileName != null ? Optional.of(fileName.toString()) : Optional.empty();
+            } catch (URISyntaxException e) {
+                return Optional.empty();
+            }
+        }
+        return Optional.empty();
     }
 
     private Stream<URL> classLoaderUrls(ClassLoader classLoader) {

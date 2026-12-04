@@ -19,6 +19,7 @@ package org.pipelineframework.tpl;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -57,6 +58,8 @@ public final class TplModuleResolver {
         SourceManifest sourceManifest
     ) {
     }
+
+    private static final int MAX_IMPORT_DEPTH = 64;
 
     private final Path containmentRoot;
     private final Set<Path> visited = new LinkedHashSet<>();
@@ -163,6 +166,11 @@ public final class TplModuleResolver {
             throw new TplDiagnosticException(originSpan, "Imported TPL file not found: " + normalized);
         }
 
+        if (stack.size() >= MAX_IMPORT_DEPTH) {
+            throw new TplDiagnosticException(originSpan,
+                "TPL import chain exceeds maximum supported depth of " + MAX_IMPORT_DEPTH + " at '" + normalized + "'");
+        }
+
         String content;
         try {
             content = Files.readString(normalized, StandardCharsets.UTF_8);
@@ -225,10 +233,22 @@ public final class TplModuleResolver {
         if (rawRelative == null || rawRelative.isBlank()) {
             throw new TplDiagnosticException(span, kind + " path must not be blank");
         }
-        Path candidate = Path.of(rawRelative);
+        Path candidate;
+        try {
+            candidate = Path.of(rawRelative);
+        } catch (InvalidPathException e) {
+            throw new TplDiagnosticException(span,
+                "Invalid relative " + kind + " path '" + rawRelative + "': " + e.getMessage(), e);
+        }
         if (candidate.isAbsolute()) {
             throw new TplDiagnosticException(span,
                 "Absolute path '" + rawRelative + "' is not allowed in " + kind + "(...)");
+        }
+        for (Path segment : candidate) {
+            if (segment.toString().indexOf('\\') >= 0) {
+                throw new TplDiagnosticException(span,
+                    "Relative " + kind + " path '" + rawRelative + "' must not contain literal backslashes in path segments");
+            }
         }
         Path resolved = canonicalizePath(baseDir.resolve(candidate), span);
         if (!resolved.startsWith(containmentRoot)) {
@@ -521,9 +541,21 @@ public final class TplModuleResolver {
             }
         }
         if (normalized.startsWith(containmentRoot)) {
-            String rel = containmentRoot.relativize(normalized).toString().replace('\\', '/');
-            return rel.isEmpty() ? normalized.getFileName().toString() : rel;
+            Path rel = containmentRoot.relativize(normalized);
+            String joined = joinPathSegments(rel);
+            return joined.isEmpty() ? normalized.getFileName().toString() : joined;
         }
-        return normalized.toString().replace('\\', '/');
+        return joinPathSegments(normalized);
+    }
+
+    private static String joinPathSegments(Path path) {
+        StringBuilder sb = new StringBuilder();
+        for (Path segment : path) {
+            if (sb.length() > 0) {
+                sb.append('/');
+            }
+            sb.append(segment.toString());
+        }
+        return sb.toString();
     }
 }

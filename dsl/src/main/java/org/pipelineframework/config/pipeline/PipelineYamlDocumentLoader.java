@@ -297,7 +297,8 @@ public final class PipelineYamlDocumentLoader {
                 }
                 continue;
             }
-            if (c == '/' && idx + 1 < len && line.charAt(idx + 1) == '/') {
+            if (c == '/' && idx + 1 < len && line.charAt(idx + 1) == '/'
+                && (idx == 0 || Character.isWhitespace(line.charAt(idx - 1)))) {
                 break;
             }
             boolean canStartQuote = idx == 0
