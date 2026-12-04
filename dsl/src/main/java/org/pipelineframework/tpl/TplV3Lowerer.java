@@ -71,7 +71,7 @@ public final class TplV3Lowerer {
     }
 
     private static final Set<String> RESERVED_STEP_KEYS = Set.of(
-        "name", "kind", "service", "cardinality", "input", "output", "accepts", "java",
+        "name", "kind", "service", "cardinality", "input", "output", "accepts",
         "pipeline", "using", "operation", "operationVersion", "command", "commandIdGenerator",
         "duplicatePolicy", "policy", "capture", "await", "inboundMapper", "outboundMapper", "terminal",
         "streaming", "sideEffect", "inlineExpression", "parallel");
@@ -79,14 +79,14 @@ public final class TplV3Lowerer {
     private final ResolvedProgram program;
     private final Map<String, TypeDecl> typesByName = new LinkedHashMap<>();
     private final Map<String, RecordDecl> synthesizedTypes = new LinkedHashMap<>();
+    private final Map<String, String> protocolTypeAliases = new LinkedHashMap<>();
     private final Map<String, String> javaTypeByCanonicalName = new LinkedHashMap<>();
     private final Map<String, PipelineDecl> pipelinesByName = new LinkedHashMap<>();
     private final Map<String, TypeRef> pipelineInputByName = new LinkedHashMap<>();
     private final Map<String, ConnectorDecl> connectorsByName = new LinkedHashMap<>();
     private final Map<String, PluginDecl> pluginsByName = new LinkedHashMap<>();
     private final Map<String, String> blockAliasToQualifiedId = new LinkedHashMap<>();
-    private final Map<String, String> explicitJavaImports = new LinkedHashMap<>();
-    private final List<String> wildcardJavaPackages = new ArrayList<>();
+    private final Map<String, String> explicitJavaBindings = new LinkedHashMap<>();
     private final SourceSpanIndex.Builder spans = SourceSpanIndex.builder();
     private final List<PluginAttachment> pluginAttachments = new ArrayList<>();
     private final List<PipelineStepRecord> loweredSteps = new ArrayList<>();
@@ -123,6 +123,12 @@ public final class TplV3Lowerer {
         }
         if (!program.publishes().isEmpty()) {
             root.put("publish", lowerBoundaries(program.publishes(), false));
+        }
+        if (!program.httpPayloads().isEmpty()) {
+            root.put("httpPayloads", lowerHttpPayloads());
+        }
+        if (!program.representations().isEmpty()) {
+            root.put("representations", lowerRepresentations());
         }
         if (!program.blockUses().isEmpty()) {
             Map<String, Object> bindings = lowerBlockBindings();
@@ -185,18 +191,40 @@ public final class TplV3Lowerer {
     }
 
     private void indexDeclarations() {
-        for (JavaImportDecl imp : program.javaImports()) {
-            if (imp.wildcard()) {
-                if (!wildcardJavaPackages.contains(imp.packageOrClass())) {
-                    wildcardJavaPackages.add(imp.packageOrClass());
+        for (JavaBindDecl bind : program.javaBindings()) {
+            if (bind.protocolContribution()) {
+                String canonical = "<" + bind.target() + ">";
+                String shortName = bind.alias().orElseGet(() -> {
+                    int dot = bind.target().lastIndexOf('.');
+                    return dot >= 0 ? bind.target().substring(dot + 1) : bind.target();
+                });
+                String prevAlias = protocolTypeAliases.putIfAbsent(shortName, canonical);
+                if (prevAlias != null && !prevAlias.equals(canonical)) {
+                    throw new TplDiagnosticException(bind.span(),
+                        "Ambiguous protocol type alias '" + shortName + "': '" + prevAlias + "' and '" + canonical
+                            + "'; use 'as <Alias>' to disambiguate");
+                }
+                String prevJava = javaTypeByCanonicalName.putIfAbsent(canonical, bind.javaClass());
+                if (prevJava != null && !prevJava.equals(bind.javaClass())) {
+                    throw new TplDiagnosticException(bind.span(),
+                        "Conflicting Java binding for '" + canonical + "': '" + prevJava + "' and '" + bind.javaClass() + "'");
+                }
+                String prevSym = explicitJavaBindings.putIfAbsent(shortName, bind.javaClass());
+                if (prevSym != null && !prevSym.equals(bind.javaClass())) {
+                    throw new TplDiagnosticException(bind.span(),
+                        "Conflicting Java binding for '" + shortName + "': '" + prevSym + "' and '" + bind.javaClass() + "'");
                 }
             } else {
-                String fqcn = imp.packageOrClass();
-                String simple = fqcn.substring(fqcn.lastIndexOf('.') + 1);
-                String previous = explicitJavaImports.putIfAbsent(simple, fqcn);
-                if (previous != null && !previous.equals(fqcn)) {
-                    throw new TplDiagnosticException(imp.span(),
-                        "Ambiguous Java import for simple name '" + simple + "': '" + previous + "' and '" + fqcn + "'");
+                String name = bind.alias().orElse(bind.target());
+                String prevSym = explicitJavaBindings.putIfAbsent(name, bind.javaClass());
+                if (prevSym != null && !prevSym.equals(bind.javaClass())) {
+                    throw new TplDiagnosticException(bind.span(),
+                        "Conflicting Java binding for '" + name + "': '" + prevSym + "' and '" + bind.javaClass() + "'");
+                }
+                String prevJava = javaTypeByCanonicalName.putIfAbsent(name, bind.javaClass());
+                if (prevJava != null && !prevJava.equals(bind.javaClass())) {
+                    throw new TplDiagnosticException(bind.span(),
+                        "Conflicting Java binding for type '" + name + "': '" + prevJava + "' and '" + bind.javaClass() + "'");
                 }
             }
         }
@@ -218,6 +246,18 @@ public final class TplV3Lowerer {
                 throw new TplDiagnosticException(p.span(), "Duplicate publish declaration '" + p.name() + "'");
             }
         }
+        Set<String> seenHttpPayloads = new LinkedHashSet<>();
+        for (HttpPayloadDecl hp : program.httpPayloads()) {
+            if (!seenHttpPayloads.add(hp.name())) {
+                throw new TplDiagnosticException(hp.span(), "Duplicate payload boundary declaration '" + hp.name() + "'");
+            }
+        }
+        Set<String> seenRepresentations = new LinkedHashSet<>();
+        for (RepresentationDecl r : program.representations()) {
+            if (!seenRepresentations.add(r.key())) {
+                throw new TplDiagnosticException(r.span(), "Duplicate representation configuration '" + r.key() + "'");
+            }
+        }
         for (PluginDecl p : program.plugins()) {
             if (pluginsByName.putIfAbsent(p.name(), p) != null) {
                 throw new TplDiagnosticException(p.span(), "Duplicate plugin declaration '" + p.name() + "'");
@@ -227,7 +267,15 @@ public final class TplV3Lowerer {
             if (typesByName.putIfAbsent(t.name(), t) != null) {
                 throw new TplDiagnosticException(t.span(), "Duplicate type declaration '" + t.name() + "'");
             }
-            t.javaClass().ifPresent(java -> javaTypeByCanonicalName.put(t.name(), java));
+            if (t.javaClass().isPresent()) {
+                String java = t.javaClass().orElseThrow();
+                String existing = javaTypeByCanonicalName.putIfAbsent(t.name(), java);
+                if (existing != null && !existing.equals(java)) {
+                    throw new TplDiagnosticException(t.span(),
+                        "Conflicting Java binding for type '" + t.name() + "': '" + existing + "' and '" + java + "'");
+                }
+                explicitJavaBindings.putIfAbsent(t.name(), java);
+            }
             spans.type(t.name(), t.span());
         }
         for (PipelineDecl p : program.pipelines()) {
@@ -309,6 +357,59 @@ public final class TplV3Lowerer {
                 entry.put("payload", payload);
             }
             out.put(d.name(), entry);
+        }
+        return out;
+    }
+
+    private Map<String, Object> lowerHttpPayloads() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (HttpPayloadDecl p : program.httpPayloads()) {
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("direction", p.direction());
+            entry.put("object", p.objectName());
+            Map<String, Object> raw = lowerValueMap(p.config());
+            for (var kv : raw.entrySet()) {
+                String k = kv.getKey();
+                Object v = kv.getValue();
+                if ("direction".equals(k) || "object".equals(k)) {
+                    throw new TplDiagnosticException(p.span(),
+                        "Payload boundary '" + p.name() + "' sets '" + k
+                            + "' in its header and must not repeat it in parameters");
+                }
+                if ("field".equals(k)) {
+                    if (raw.containsKey("canonicalType") || raw.containsKey("referenceField")) {
+                        throw new TplDiagnosticException(p.span(),
+                            "Payload boundary '" + p.name()
+                                + "' cannot combine 'field' shorthand with 'canonicalType' or 'referenceField'");
+                    }
+                    String ref = String.valueOf(v);
+                    int dot = ref.lastIndexOf('.');
+                    if (dot <= 0 || dot >= ref.length() - 1) {
+                        throw new TplDiagnosticException(p.span(),
+                            "Payload boundary '" + p.name()
+                                + "' field shorthand must be '<CanonicalType>.<referenceField>', got '" + ref + "'");
+                    }
+                    entry.put("canonicalType", ref.substring(0, dot));
+                    entry.put("referenceField", ref.substring(dot + 1));
+                } else if ("scope".equals(k)) {
+                    if (raw.containsKey("authorizationScope")) {
+                        throw new TplDiagnosticException(p.span(),
+                            "Payload boundary '" + p.name() + "' cannot set both 'scope' and 'authorizationScope'");
+                    }
+                    entry.put("authorizationScope", v);
+                } else {
+                    entry.put(k, v);
+                }
+            }
+            out.put(p.name(), entry);
+        }
+        return out;
+    }
+
+    private Map<String, Object> lowerRepresentations() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (RepresentationDecl r : program.representations()) {
+            out.put(r.key(), lowerValueMap(r.config()));
         }
         return out;
     }
@@ -451,7 +552,10 @@ public final class TplV3Lowerer {
         allTypes.addAll(synthesizedTypes.values());
         for (TypeDecl decl : allTypes) {
             Map<String, Object> entry = new LinkedHashMap<>();
-            decl.javaClass().ifPresent(java -> entry.put("java", java));
+            Optional<String> effectiveJava = decl.javaClass()
+                .or(() -> Optional.ofNullable(javaTypeByCanonicalName.get(decl.name())));
+            effectiveJava.ifPresent(java -> entry.put("java", java));
+            Optional<String> fallbackPkg = effectiveJava.flatMap(TplV3Lowerer::packageOf);
             switch (decl) {
                 case RecordDecl r -> {
                     List<Object> fields = new ArrayList<>();
@@ -460,14 +564,14 @@ public final class TplV3Lowerer {
                     }
                     entry.put("fields", fields);
                     if (!r.mappings().isEmpty()) {
-                        entry.put("mappings", lowerMappings(r.mappings()));
+                        entry.put("mappings", lowerMappings(r.mappings(), fallbackPkg));
                     }
                 }
                 case WrapDecl w -> {
                     entry.put("wraps", renderTypeRefName(w.wrappedType()));
                     w.constraints().forEach((k, v) -> entry.put(k, lowerValue(v)));
                     if (!w.mappings().isEmpty()) {
-                        entry.put("mappings", lowerMappings(w.mappings()));
+                        entry.put("mappings", lowerMappings(w.mappings(), fallbackPkg));
                     }
                 }
                 case AliasDecl a -> entry.put("alias", renderTypeRefName(a.targetType()));
@@ -482,7 +586,7 @@ public final class TplV3Lowerer {
                     }
                     entry.put("variants", variants);
                     if (!u.mappings().isEmpty()) {
-                        entry.put("mappings", lowerMappings(u.mappings()));
+                        entry.put("mappings", lowerMappings(u.mappings(), fallbackPkg));
                     }
                 }
             }
@@ -530,15 +634,23 @@ public final class TplV3Lowerer {
         return List.of(field.name(), typeStr);
     }
 
-    private Map<String, Object> lowerMappings(List<MappingDecl> mappings) {
+    private Map<String, Object> lowerMappings(List<MappingDecl> mappings, Optional<String> fallbackPkg) {
         Map<String, Object> out = new LinkedHashMap<>();
         for (MappingDecl m : mappings) {
             Map<String, Object> entry = new LinkedHashMap<>();
-            entry.put("type", resolveJavaSymbol(m.targetClass(), m.span()));
-            m.mapperClass().ifPresent(mapper -> entry.put("mapper", resolveJavaSymbol(mapper, m.span())));
+            m.targetClass().ifPresent(target -> entry.put("type", resolveJavaSymbol(target, m.span(), fallbackPkg)));
+            m.mapperClass().ifPresent(mapper -> entry.put("mapper", resolveJavaSymbol(mapper, m.span(), fallbackPkg)));
+            if (!m.options().isEmpty()) {
+                entry.put("options", lowerValueMap(m.options()));
+            }
             out.put(m.surface(), entry);
         }
         return out;
+    }
+
+    private static Optional<String> packageOf(String fqcn) {
+        int dot = fqcn.lastIndexOf('.');
+        return dot > 0 ? Optional.of(fqcn.substring(0, dot)) : Optional.empty();
     }
 
     private Map<String, Object> lowerPipelineDefinition(PipelineDecl pipeline) {
@@ -784,7 +896,10 @@ public final class TplV3Lowerer {
                 "Step '" + stepName + "' cannot set both sideEffect = true and streaming = true");
         }
 
-        String inputTypeName = acceptHint.map(UnionAcceptHint::unionTypeName).orElse(declaredInType);
+        boolean unwrapUnionAcceptForDynamic = step.kind() == StepKind.DYNAMIC && acceptHint.isPresent();
+        String inputTypeName = unwrapUnionAcceptForDynamic
+            ? acceptHint.orElseThrow().acceptedVariantType()
+            : acceptHint.map(UnionAcceptHint::unionTypeName).orElse(declaredInType);
         String effectiveJavaInputLogical = acceptHint.map(UnionAcceptHint::acceptedVariantType).orElse(declaredInType);
 
         if (step.kind() == StepKind.PIPELINE) {
@@ -840,12 +955,12 @@ public final class TplV3Lowerer {
 
         map.put("cardinality", cardinality);
         map.put("input", inputTypeName);
-        if (acceptHint.isPresent()) {
+        if (acceptHint.isPresent() && !unwrapUnionAcceptForDynamic) {
             map.put("accepts", List.of(acceptHint.orElseThrow().acceptedVariantType()));
         }
         map.put("output", outputTypeName);
 
-        emitJavaBindingsIfPresent(map, effectiveJavaInputLogical, outputTypeName);
+        emitJavaBindingsIfPresent(map, effectiveJavaInputLogical, outputTypeName, step.params().get("java"), stepName);
 
         ValueExpr captureVal = step.params().get("capture");
         if (captureVal != null) {
@@ -1005,7 +1120,7 @@ public final class TplV3Lowerer {
         }
 
         String targetType = route.explicitTargetType()
-            .map(TplV3Lowerer::renderTypeRefName)
+            .map(this::renderTypeRefName)
             .or(() -> nextExpected.map(FlowState::typeName))
             .orElseThrow(() -> new TplDiagnosticException(route.span(),
                 "Cannot infer route target type; specify 'route " + declaredInType + " to <TargetUnion>'"));
@@ -1398,6 +1513,9 @@ public final class TplV3Lowerer {
         }
         PipelineDecl callee = pipelinesByName.get(rawRef);
         if (callee == null) {
+            if (program.app().isEmpty() && program.modulePackage().isEmpty()) {
+                return;
+            }
             throw new TplDiagnosticException(step.span(),
                 "Unknown pipeline or block '" + rawRef + "' referenced by step '" + stepName + "'");
         }
@@ -1539,7 +1657,7 @@ public final class TplV3Lowerer {
         Optional<String> explicitTarget = step.usingTarget().or(() -> stringArg(step.params(), "service"));
         if (explicitTarget.isPresent()) {
             String raw = explicitTarget.orElseThrow();
-            if (raw.contains(".") || explicitJavaImports.containsKey(raw)
+            if (raw.contains(".") || explicitJavaBindings.containsKey(raw)
                 || (!raw.isEmpty() && Character.isUpperCase(raw.charAt(0)))) {
                 return Optional.of(resolveJavaSymbol(raw, step.span()));
             }
@@ -1547,20 +1665,19 @@ public final class TplV3Lowerer {
         }
 
         String convClass = TplNaming.conventionalServiceClassName(step.verb(), inputType);
-        if (explicitJavaImports.containsKey(convClass)) {
-            return Optional.of(explicitJavaImports.get(convClass));
+        if (explicitJavaBindings.containsKey(convClass)) {
+            return Optional.of(explicitJavaBindings.get(convClass));
         }
         String verbOnlyClass = TplNaming.verbOnlyServiceClassName(step.verb());
-        if (explicitJavaImports.containsKey(verbOnlyClass)) {
-            return Optional.of(explicitJavaImports.get(verbOnlyClass));
+        if (explicitJavaBindings.containsKey(verbOnlyClass)) {
+            return Optional.of(explicitJavaBindings.get(verbOnlyClass));
         }
         String plainService = TplNaming.toPascalCase(step.verb()) + "Service";
-        if (explicitJavaImports.containsKey(plainService)) {
-            return Optional.of(explicitJavaImports.get(plainService));
+        if (explicitJavaBindings.containsKey(plainService)) {
+            return Optional.of(explicitJavaBindings.get(plainService));
         }
 
-        boolean javaMode = !wildcardJavaPackages.isEmpty()
-            || javaTypeByCanonicalName.containsKey(inputType)
+        boolean javaMode = javaTypeByCanonicalName.containsKey(inputType)
             || javaTypeByCanonicalName.containsKey(outputType);
         if (javaMode) {
             return Optional.of(resolveJavaSymbol(convClass, step.span()));
@@ -1572,11 +1689,22 @@ public final class TplV3Lowerer {
         String using = step.connectorName()
             .or(() -> stringArg(step.params(), "using"))
             .orElseThrow(() -> new TplDiagnosticException(step.span(),
-                "query step requires 'using <connector>.<operation>[@version]'"));
-        String op = step.operationName()
+                "query step requires 'using <connector>.<operation>[@version]' or 'using <capability>/<operation>[@version]'"));
+        Optional<String> opOpt = step.operationName()
             .or(() -> stringArg(step.params(), "operation"))
-            .or(() -> stringArg(step.params(), "op"))
-            .orElseThrow(() -> new TplDiagnosticException(step.span(), "query step requires an operation name"));
+            .or(() -> stringArg(step.params(), "op"));
+        String op;
+        if (opOpt.isPresent()) {
+            op = opOpt.orElseThrow();
+        } else {
+            int firstDot = using.indexOf('.');
+            if (firstDot > 0 && firstDot < using.length() - 1) {
+                op = using.substring(firstDot + 1);
+                using = using.substring(0, firstDot);
+            } else {
+                throw new TplDiagnosticException(step.span(), "query step requires an operation name");
+            }
+        }
         int version = resolveOperationVersion(step);
         map.put("using", using);
         map.put("operation", op);
@@ -1588,6 +1716,19 @@ public final class TplV3Lowerer {
         Optional<String> opOpt = step.operationName()
             .or(() -> stringArg(step.params(), "operation"))
             .or(() -> stringArg(step.params(), "op"));
+        if (usingOpt.isPresent() && opOpt.isEmpty()) {
+            String rawUsing = usingOpt.orElseThrow();
+            int firstDot = rawUsing.indexOf('.');
+            if (firstDot > 0 && firstDot < rawUsing.length() - 1) {
+                usingOpt = Optional.of(rawUsing.substring(0, firstDot));
+                opOpt = Optional.of(rawUsing.substring(firstDot + 1));
+            } else if (step.operationVersion().isEmpty()
+                && step.params().get("version") == null
+                && step.params().get("operationVersion") == null) {
+                usingOpt = Optional.empty();
+                opOpt = Optional.of(rawUsing);
+            }
+        }
         if (usingOpt.isPresent()) {
             map.put("using", usingOpt.orElseThrow());
             map.put("operation", opOpt.orElseThrow(() ->
@@ -1598,7 +1739,7 @@ public final class TplV3Lowerer {
             map.put("command", opOpt.orElseThrow());
         } else {
             throw new TplDiagnosticException(step.span(),
-                "command step requires 'using <connector>.<operation>[@version]' or 'using <nativeCommand>'");
+                "command step requires 'using <connector>.<operation>[@version]', 'using <capability>/<operation>[@version]', or 'using <nativeCommand>'");
         }
         ValueExpr idGen = step.params().getOrDefault("id", step.params().get("commandIdGenerator"));
         if (idGen != null) {
@@ -1847,7 +1988,7 @@ public final class TplV3Lowerer {
             .anyMatch(a -> a.body() instanceof BypassArm || (a.body() instanceof TerminalArm t && t.flow().isEmpty()));
 
         Optional<String> targetUnionOpt = match.explicitTargetUnion()
-            .map(TplV3Lowerer::renderTypeRefName)
+            .map(this::renderTypeRefName)
             .or(() -> nextExpected.map(FlowState::typeName).filter(this::isUnionType));
 
         Set<String> armOutputTypes = new LinkedHashSet<>();
@@ -2004,8 +2145,36 @@ public final class TplV3Lowerer {
     }
 
     private void emitJavaBindingsIfPresent(Map<String, Object> map, String logicalIn, String logicalOut) {
+        emitJavaBindingsIfPresent(map, logicalIn, logicalOut, null, "");
+    }
+
+    private void emitJavaBindingsIfPresent(
+        Map<String, Object> map,
+        String logicalIn,
+        String logicalOut,
+        ValueExpr javaParam,
+        String stepName
+    ) {
         String javaIn = javaTypeByCanonicalName.get(logicalIn);
         String javaOut = javaTypeByCanonicalName.get(logicalOut);
+        if (javaParam != null) {
+            if (!(javaParam instanceof MapVal javaOverride)) {
+                throw new TplDiagnosticException(javaParam.span(),
+                    "'java' parameter on step '" + stepName + "' must be a map, e.g. java = (input = ..., output = ...)");
+            }
+            Optional<String> inFallback = Optional.ofNullable(javaIn).flatMap(TplV3Lowerer::packageOf);
+            Optional<String> outFallback = Optional.ofNullable(javaOut).flatMap(TplV3Lowerer::packageOf);
+            for (var e : javaOverride.entries().entrySet()) {
+                if ("input".equals(e.getKey())) {
+                    javaIn = resolveJavaSymbol(asIdentOrString(e.getValue()), e.getValue().span(), inFallback);
+                } else if ("output".equals(e.getKey())) {
+                    javaOut = resolveJavaSymbol(asIdentOrString(e.getValue()), e.getValue().span(), outFallback);
+                } else {
+                    throw new TplDiagnosticException(e.getValue().span(),
+                        "Unsupported key '" + e.getKey() + "' in step 'java' parameter (only 'input' and 'output' are supported)");
+                }
+            }
+        }
         if (javaIn != null && javaOut != null) {
             Map<String, Object> javaMap = new LinkedHashMap<>();
             javaMap.put("input", javaIn);
@@ -2179,20 +2348,23 @@ public final class TplV3Lowerer {
     }
 
     private String resolveJavaSymbol(String symbol, SourceSpan span) {
+        return resolveJavaSymbol(symbol, span, Optional.empty());
+    }
+
+    private String resolveJavaSymbol(String symbol, SourceSpan span, Optional<String> fallbackPkg) {
         if (symbol.contains(".")) {
             return symbol;
         }
-        String explicit = explicitJavaImports.get(symbol);
+        String explicit = explicitJavaBindings.get(symbol);
         if (explicit != null) {
             return explicit;
         }
-        if (wildcardJavaPackages.size() == 1) {
-            return wildcardJavaPackages.get(0) + "." + symbol;
+        String boundType = javaTypeByCanonicalName.get(symbol);
+        if (boundType != null) {
+            return boundType;
         }
-        if (wildcardJavaPackages.size() > 1) {
-            throw new TplDiagnosticException(span,
-                "Ambiguous Java class '" + symbol + "' across multiple wildcard imports " + wildcardJavaPackages
-                    + "; add an explicit 'import java <pkg>." + symbol + "' or use its fully-qualified name");
+        if (fallbackPkg.isPresent()) {
+            return fallbackPkg.orElseThrow() + "." + symbol;
         }
         if (program.modulePackage().isPresent()) {
             return program.modulePackage().orElseThrow() + "." + symbol;
@@ -2206,7 +2378,7 @@ public final class TplV3Lowerer {
 
     private static boolean isHandledParam(StepKind kind, String key) {
         if ("capture".equals(key) || "inboundMapper".equals(key) || "outboundMapper".equals(key)
-            || "streaming".equals(key) || "sideEffect".equals(key)) {
+            || "streaming".equals(key) || "sideEffect".equals(key) || "java".equals(key)) {
             return true;
         }
         return switch (kind) {
@@ -2313,8 +2485,11 @@ public final class TplV3Lowerer {
         };
     }
 
-    private static String renderTypeRefName(TypeRef ref) {
-        return ref.protocolContribution() ? "<" + ref.name() + ">" : ref.name();
+    private String renderTypeRefName(TypeRef ref) {
+        if (ref.protocolContribution()) {
+            return "<" + ref.name() + ">";
+        }
+        return protocolTypeAliases.getOrDefault(ref.name(), ref.name());
     }
 
     private Map<String, Object> lowerValueMap(Map<String, ValueExpr> map) {

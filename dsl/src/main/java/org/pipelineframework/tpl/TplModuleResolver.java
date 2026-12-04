@@ -47,10 +47,12 @@ public final class TplModuleResolver {
         TplFile rootFile,
         Optional<String> modulePackage,
         Optional<AppDecl> app,
-        List<JavaImportDecl> javaImports,
+        List<JavaBindDecl> javaBindings,
         List<ConnectorDecl> connectors,
         List<BoundaryDecl> sources,
         List<BoundaryDecl> publishes,
+        List<HttpPayloadDecl> httpPayloads,
+        List<RepresentationDecl> representations,
         List<PluginDecl> plugins,
         List<BlockUseDecl> blockUses,
         List<TypeDecl> types,
@@ -68,10 +70,12 @@ public final class TplModuleResolver {
     private final Set<String> recordedManifestKeys = new LinkedHashSet<>();
     private final Map<Path, String> includeSnapshotCache = new LinkedHashMap<>();
 
-    private final List<JavaImportDecl> javaImports = new ArrayList<>();
+    private final List<JavaBindDecl> javaBindings = new ArrayList<>();
     private final List<ConnectorDecl> connectors = new ArrayList<>();
     private final List<BoundaryDecl> sources = new ArrayList<>();
     private final List<BoundaryDecl> publishes = new ArrayList<>();
+    private final List<HttpPayloadDecl> httpPayloads = new ArrayList<>();
+    private final List<RepresentationDecl> representations = new ArrayList<>();
     private final List<PluginDecl> plugins = new ArrayList<>();
     private final List<BlockUseDecl> blockUses = new ArrayList<>();
     private final List<TypeDecl> types = new ArrayList<>();
@@ -111,10 +115,12 @@ public final class TplModuleResolver {
             checked,
             checked.modulePackage(),
             checked.app(),
-            checked.javaImports(),
+            checked.javaBindings(),
             checked.connectors(),
             checked.sources(),
             checked.publishes(),
+            checked.httpPayloads(),
+            checked.representations(),
             checked.plugins(),
             checked.blockUses(),
             checked.types(),
@@ -131,10 +137,12 @@ public final class TplModuleResolver {
             rootAst,
             rootAst.modulePackage(),
             rootAst.app(),
-            List.copyOf(javaImports),
+            List.copyOf(javaBindings),
             List.copyOf(connectors),
             List.copyOf(sources),
             List.copyOf(publishes),
+            List.copyOf(httpPayloads),
+            List.copyOf(representations),
             List.copyOf(plugins),
             List.copyOf(blockUses),
             List.copyOf(types),
@@ -202,10 +210,12 @@ public final class TplModuleResolver {
                 }
             }
 
-            javaImports.addAll(resolved.javaImports());
+            javaBindings.addAll(resolved.javaBindings());
             connectors.addAll(resolved.connectors());
             sources.addAll(resolved.sources());
             publishes.addAll(resolved.publishes());
+            httpPayloads.addAll(resolved.httpPayloads());
+            representations.addAll(resolved.representations());
             plugins.addAll(resolved.plugins());
             blockUses.addAll(resolved.blockUses());
             types.addAll(resolved.types());
@@ -268,6 +278,12 @@ public final class TplModuleResolver {
         List<BoundaryDecl> resolvedPublishes = file.publishes().stream()
             .map(p -> new BoundaryDecl(p.name(), p.kind(), p.provider(), resolveMap(p.config(), baseDir), p.span()))
             .toList();
+        List<HttpPayloadDecl> resolvedHttpPayloads = file.httpPayloads().stream()
+            .map(hp -> new HttpPayloadDecl(hp.name(), hp.direction(), hp.objectName(), resolveMap(hp.config(), baseDir), hp.span()))
+            .toList();
+        List<RepresentationDecl> resolvedRepresentations = file.representations().stream()
+            .map(r -> new RepresentationDecl(r.key(), resolveMap(r.config(), baseDir), r.span()))
+            .toList();
         List<PluginDecl> resolvedPlugins = file.plugins().stream()
             .map(p -> new PluginDecl(p.name(), p.implementationClass(), resolveMap(p.config(), baseDir), p.span()))
             .toList();
@@ -281,9 +297,9 @@ public final class TplModuleResolver {
             .map(p -> resolvePipeline(p, baseDir))
             .toList();
         return new TplFile(
-            file.resource(), file.span(), file.modulePackage(), file.app(), file.imports(), file.javaImports(),
-            resolvedConnectors, resolvedSources, resolvedPublishes, resolvedPlugins, resolvedBlocks,
-            resolvedTypes, resolvedPipelines);
+            file.resource(), file.span(), file.modulePackage(), file.app(), file.imports(), file.javaBindings(),
+            resolvedConnectors, resolvedSources, resolvedPublishes, resolvedHttpPayloads, resolvedRepresentations,
+            resolvedPlugins, resolvedBlocks, resolvedTypes, resolvedPipelines);
     }
 
     private TypeDecl resolveType(TypeDecl type, Path baseDir) {
@@ -294,13 +310,21 @@ public final class TplModuleResolver {
                     .map(f -> new FieldDecl(f.name(), f.optionalPresence(), f.type(), resolveMap(f.constraints(), baseDir), f.span()))
                     .toList(),
                 r.javaClass(),
-                r.mappings(),
+                resolveMappings(r.mappings(), baseDir),
                 r.span());
             case WrapDecl w -> new WrapDecl(
-                w.name(), w.wrappedType(), resolveMap(w.constraints(), baseDir), w.javaClass(), w.mappings(), w.span());
+                w.name(), w.wrappedType(), resolveMap(w.constraints(), baseDir), w.javaClass(),
+                resolveMappings(w.mappings(), baseDir), w.span());
             case AliasDecl a -> a;
-            case UnionDecl u -> u;
+            case UnionDecl u -> new UnionDecl(
+                u.name(), u.variants(), u.javaClass(), resolveMappings(u.mappings(), baseDir), u.span());
         };
+    }
+
+    private List<MappingDecl> resolveMappings(List<MappingDecl> mappings, Path baseDir) {
+        return mappings.stream()
+            .map(m -> new MappingDecl(m.surface(), m.targetClass(), m.mapperClass(), resolveMap(m.options(), baseDir), m.span()))
+            .toList();
     }
 
     private PipelineDecl resolvePipeline(PipelineDecl p, Path baseDir) {
@@ -453,13 +477,19 @@ public final class TplModuleResolver {
         file.connectors().forEach(c -> rejectIncludesInMap(c.config()));
         file.sources().forEach(s -> rejectIncludesInMap(s.config()));
         file.publishes().forEach(p -> rejectIncludesInMap(p.config()));
+        file.httpPayloads().forEach(hp -> rejectIncludesInMap(hp.config()));
+        file.representations().forEach(r -> rejectIncludesInMap(r.config()));
         file.plugins().forEach(p -> rejectIncludesInMap(p.config()));
         file.blockUses().forEach(b -> rejectIncludesInMap(b.bindings()));
         file.types().forEach(t -> {
             if (t instanceof RecordDecl r) {
                 r.fields().forEach(f -> rejectIncludesInMap(f.constraints()));
+                r.mappings().forEach(m -> rejectIncludesInMap(m.options()));
             } else if (t instanceof WrapDecl w) {
                 rejectIncludesInMap(w.constraints());
+                w.mappings().forEach(m -> rejectIncludesInMap(m.options()));
+            } else if (t instanceof UnionDecl u) {
+                u.mappings().forEach(m -> rejectIncludesInMap(m.options()));
             }
         });
         file.pipelines().forEach(p -> {

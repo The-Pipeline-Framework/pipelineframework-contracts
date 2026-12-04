@@ -41,10 +41,12 @@ public final class TplAst {
         Optional<String> modulePackage,
         Optional<AppDecl> app,
         List<ImportDecl> imports,
-        List<JavaImportDecl> javaImports,
+        List<JavaBindDecl> javaBindings,
         List<ConnectorDecl> connectors,
         List<BoundaryDecl> sources,
         List<BoundaryDecl> publishes,
+        List<HttpPayloadDecl> httpPayloads,
+        List<RepresentationDecl> representations,
         List<PluginDecl> plugins,
         List<BlockUseDecl> blockUses,
         List<TypeDecl> types,
@@ -56,10 +58,12 @@ public final class TplAst {
             Objects.requireNonNull(modulePackage, "modulePackage");
             Objects.requireNonNull(app, "app");
             imports = List.copyOf(imports);
-            javaImports = List.copyOf(javaImports);
+            javaBindings = List.copyOf(javaBindings);
             connectors = List.copyOf(connectors);
             sources = List.copyOf(sources);
             publishes = List.copyOf(publishes);
+            httpPayloads = List.copyOf(httpPayloads);
+            representations = List.copyOf(representations);
             plugins = List.copyOf(plugins);
             blockUses = List.copyOf(blockUses);
             types = List.copyOf(types);
@@ -78,7 +82,13 @@ public final class TplAst {
     public record ImportDecl(String relativePath, SourceSpan span) {
     }
 
-    public record JavaImportDecl(String packageOrClass, boolean wildcard, SourceSpan span) {
+    public record JavaBindDecl(
+        String target,
+        boolean protocolContribution,
+        Optional<String> alias,
+        String javaClass,
+        SourceSpan span
+    ) {
     }
 
     public record ConnectorDecl(
@@ -101,6 +111,28 @@ public final class TplAst {
         SourceSpan span
     ) {
         public BoundaryDecl {
+            config = Collections.unmodifiableMap(new LinkedHashMap<>(config));
+        }
+    }
+
+    public record HttpPayloadDecl(
+        String name,
+        String direction,
+        String objectName,
+        Map<String, ValueExpr> config,
+        SourceSpan span
+    ) {
+        public HttpPayloadDecl {
+            config = Collections.unmodifiableMap(new LinkedHashMap<>(config));
+        }
+    }
+
+    public record RepresentationDecl(
+        String key,
+        Map<String, ValueExpr> config,
+        SourceSpan span
+    ) {
+        public RepresentationDecl {
             config = Collections.unmodifiableMap(new LinkedHashMap<>(config));
         }
     }
@@ -164,10 +196,18 @@ public final class TplAst {
 
     public record MappingDecl(
         String surface,
-        String targetClass,
+        Optional<String> targetClass,
         Optional<String> mapperClass,
+        Map<String, ValueExpr> options,
         SourceSpan span
     ) {
+        public MappingDecl {
+            options = Collections.unmodifiableMap(new LinkedHashMap<>(options));
+        }
+
+        public MappingDecl(String surface, String targetClass, Optional<String> mapperClass, SourceSpan span) {
+            this(surface, Optional.of(targetClass), mapperClass, Map.of(), span);
+        }
     }
 
     public sealed interface TypeDecl permits RecordDecl, WrapDecl, AliasDecl, UnionDecl {
