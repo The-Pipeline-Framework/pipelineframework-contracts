@@ -25,8 +25,26 @@ public record PipelineBundleStepDescriptor(
     String runtimeClass,
     String clientClass,
     Map<String, Object> deferredCompletion,
-    Map<String, Object> paging
+    Map<String, Object> paging,
+    Map<String, Object> inlineExpression,
+    Map<String, Object> parallel
 ) {
+    public PipelineBundleStepDescriptor(
+        int index,
+        String authoredName,
+        String kind,
+        String cardinality,
+        String inputTypeId,
+        String outputTypeId,
+        String runtimeClass,
+        String clientClass,
+        Map<String, Object> deferredCompletion,
+        Map<String, Object> paging
+    ) {
+        this(index, authoredName, kind, cardinality, inputTypeId, outputTypeId,
+            runtimeClass, clientClass, deferredCompletion, paging, Map.of(), Map.of());
+    }
+
     public PipelineBundleStepDescriptor(
         int index,
         String authoredName,
@@ -39,11 +57,39 @@ public record PipelineBundleStepDescriptor(
         Map<String, Object> deferredCompletion
     ) {
         this(index, authoredName, kind, cardinality, inputTypeId, outputTypeId,
-            runtimeClass, clientClass, deferredCompletion, Map.of());
+            runtimeClass, clientClass, deferredCompletion, Map.of(), Map.of(), Map.of());
     }
 
     public PipelineBundleStepDescriptor {
-        deferredCompletion = deferredCompletion == null ? Map.of() : Map.copyOf(deferredCompletion);
-        paging = paging == null ? Map.of() : Map.copyOf(paging);
+        deferredCompletion = deferredCompletion == null ? Map.of() : deepSnapshotMap(deferredCompletion);
+        paging = paging == null ? Map.of() : deepSnapshotMap(paging);
+        inlineExpression = inlineExpression == null ? Map.of() : deepSnapshotMap(inlineExpression);
+        parallel = parallel == null ? Map.of() : deepSnapshotMap(parallel);
+    }
+
+    private static Map<String, Object> deepSnapshotMap(Map<String, Object> source) {
+        if (source.isEmpty()) {
+            return Map.of();
+        }
+        java.util.LinkedHashMap<String, Object> copy = new java.util.LinkedHashMap<>(source.size());
+        source.forEach((key, value) -> copy.put(key, deepSnapshotValue(value)));
+        return java.util.Collections.unmodifiableMap(copy);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object deepSnapshotValue(Object value) {
+        if (value instanceof Map<?, ?> nestedMap) {
+            java.util.LinkedHashMap<Object, Object> copy = new java.util.LinkedHashMap<>(nestedMap.size());
+            nestedMap.forEach((k, v) -> copy.put(k, deepSnapshotValue(v)));
+            return java.util.Collections.unmodifiableMap(copy);
+        }
+        if (value instanceof java.util.List<?> nestedList) {
+            java.util.ArrayList<Object> copy = new java.util.ArrayList<>(nestedList.size());
+            for (Object item : nestedList) {
+                copy.add(deepSnapshotValue(item));
+            }
+            return java.util.Collections.unmodifiableList(copy);
+        }
+        return value;
     }
 }

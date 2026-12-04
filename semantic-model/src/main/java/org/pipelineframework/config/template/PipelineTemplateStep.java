@@ -21,6 +21,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
+import org.pipelineframework.config.expression.InlineStepContract;
+import org.pipelineframework.config.parallel.ParallelForkJoinContract;
 import org.pipelineframework.config.pipeline.PipelineYamlCallable;
 import org.pipelineframework.config.pipeline.PipelineStepPaging;
 
@@ -38,7 +40,14 @@ import org.pipelineframework.config.pipeline.PipelineStepPaging;
  * @param execution optional execution metadata for local/remote step invocation
  * @param accepts optional concrete contract types accepted by this step for branch-aware routing
  * @param terminal whether this step is the mandatory terminal merge for a branch-aware pipeline
+ * @param pipelineReference optional nested pipeline definition reference
+ * @param callables optional model-callable operations exposed on this step
+ * @param modelInputExcludes field paths excluded from model input schemas
+ * @param callContext typed context paths supplied to model calls
  * @param deferredOperationOutputTypeName immediate authored-operation output when final completion is deferred
+ * @param paging optional source paging declaration
+ * @param inlineExpression optional pure inline expression step contract (ADR-0097)
+ * @param parallel optional structured parallel fork-join contract (ADR-0098)
  */
 public record PipelineTemplateStep(
     String name,
@@ -57,7 +66,9 @@ public record PipelineTemplateStep(
     List<String> modelInputExcludes,
     Map<String, String> callContext,
     Optional<String> deferredOperationOutputTypeName,
-    Optional<PipelineStepPaging> paging
+    Optional<PipelineStepPaging> paging,
+    Optional<InlineStepContract> inlineExpression,
+    Optional<ParallelForkJoinContract> parallel
 ) {
     public PipelineTemplateStep {
         inputFields = inputFields == null ? null : List.copyOf(inputFields);
@@ -75,6 +86,24 @@ public record PipelineTemplateStep(
             .map(String::trim)
             .filter(type -> !type.isEmpty());
         paging = Objects.requireNonNull(paging, "paging must not be null");
+        inlineExpression = Objects.requireNonNull(inlineExpression, "inlineExpression must not be null");
+        parallel = Objects.requireNonNull(parallel, "parallel must not be null");
+    }
+
+    /** Existing constructor shape for steps without inline expressions or parallel fork-join. */
+    public PipelineTemplateStep(
+        String name, String cardinality, String inputTypeName,
+        List<PipelineTemplateField> inputFields, String inboundMapper, String outputTypeName,
+        List<PipelineTemplateField> outputFields, String outboundMapper,
+        PipelineTemplateStepExecution execution, List<String> accepts, boolean terminal,
+        Optional<String> pipelineReference, Map<String, PipelineYamlCallable> callables,
+        List<String> modelInputExcludes, Map<String, String> callContext,
+        Optional<String> deferredOperationOutputTypeName,
+        Optional<PipelineStepPaging> paging) {
+        this(name, cardinality, inputTypeName, inputFields, inboundMapper, outputTypeName,
+            outputFields, outboundMapper, execution, accepts, terminal, pipelineReference,
+            callables, modelInputExcludes, callContext, deferredOperationOutputTypeName,
+            paging, Optional.empty(), Optional.empty());
     }
 
     /** Existing constructor shape for steps that do not declare paging. */
@@ -152,7 +181,9 @@ public record PipelineTemplateStep(
             modelInputExcludes,
             callContext,
             deferredOperationOutputTypeName,
-            paging);
+            paging,
+            inlineExpression,
+            parallel);
     }
 
     /** Backward-compatible constructor shape before pipeline invocation references were added. */

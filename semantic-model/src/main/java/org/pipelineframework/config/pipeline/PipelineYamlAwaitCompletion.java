@@ -16,21 +16,57 @@
 
 package org.pipelineframework.config.pipeline;
 
+import java.util.Objects;
+import java.util.Optional;
+
+import org.pipelineframework.config.expression.InlineAwaitProjectorContract;
+
 /**
  * Request-aware Await completion configuration.
  *
  * @param type actor-supplied completion payload type
- * @param projector pure {@code AwaitCompletionProjector} implementation
+ * @param projector pure {@code AwaitCompletionProjector} implementation class (blank when {@code inlineProjector} is present)
+ * @param inlineProjector optional pure inline completion projector contract (ADR-0097)
  */
-public record PipelineYamlAwaitCompletion(String type, String projector) {
+public record PipelineYamlAwaitCompletion(
+    String type,
+    String projector,
+    Optional<InlineAwaitProjectorContract> inlineProjector
+) {
     public PipelineYamlAwaitCompletion {
         if (type == null || type.isBlank()) {
             throw new IllegalArgumentException("await.completion.type must be defined");
         }
-        if (projector == null || projector.isBlank()) {
+        inlineProjector = Objects.requireNonNull(inlineProjector, "inlineProjector must not be null");
+        if (inlineProjector.isEmpty() && (projector == null || projector.isBlank())) {
             throw new IllegalArgumentException("await.completion.projector must be defined");
         }
+        if (inlineProjector.isPresent() && projector != null && !projector.isBlank()) {
+            throw new IllegalArgumentException("await.completion must declare either projector or inlineProjector, not both");
+        }
         type = type.trim();
-        projector = projector.trim();
+        projector = projector == null ? "" : projector.trim();
+    }
+
+    /**
+     * Creates a class-backed completion projector configuration.
+     *
+     * @param type actor-supplied completion payload type
+     * @param projector pure {@code AwaitCompletionProjector} class name
+     */
+    public PipelineYamlAwaitCompletion(String type, String projector) {
+        this(type, projector, Optional.empty());
+    }
+
+    /**
+     * Creates an inline pure-expression completion projector configuration.
+     *
+     * @param type actor-supplied completion payload type
+     * @param inlineProjector pure inline completion projector contract
+     * @return completion configuration
+     */
+    public static PipelineYamlAwaitCompletion inline(String type, InlineAwaitProjectorContract inlineProjector) {
+        return new PipelineYamlAwaitCompletion(
+            type, "", Optional.of(Objects.requireNonNull(inlineProjector, "inlineProjector must not be null")));
     }
 }

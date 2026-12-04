@@ -1038,7 +1038,6 @@ class TplCompilerFrontendTest {
         assertEquals("RETURN_RECORDED", writeBind.get("duplicatePolicy"));
         assertFalse(writeBind.containsKey("kind"));
 
-        // Sibling block pipeline call allowed in Block fragments; `import java` rejected clearly
         String siblingBlock = """
             bind ChatState = java org.pipelineframework.blocks.chat.ChatState
             bind ChatPrompt = java org.pipelineframework.blocks.chat.ChatPrompt
