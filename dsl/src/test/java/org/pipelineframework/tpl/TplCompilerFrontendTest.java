@@ -232,9 +232,9 @@ class TplCompilerFrontendTest {
             module org.pipelineframework.restaurantapproval
             app "Restaurant Approval" via rest on compute
 
-            import java org.pipelineframework.restaurantapproval.validate_order_request.service.ProcessValidateOrderRequestService
-            import java org.pipelineframework.restaurantapproval.create_pending_approval.service.ProcessCreatePendingApprovalService
-            import java org.pipelineframework.restaurantapproval.finalize_restaurant_decision.service.ProcessFinalizeRestaurantDecisionService
+            bind ProcessValidateOrderRequestService = java org.pipelineframework.restaurantapproval.validate_order_request.service.ProcessValidateOrderRequestService
+            bind ProcessCreatePendingApprovalService = java org.pipelineframework.restaurantapproval.create_pending_approval.service.ProcessCreatePendingApprovalService
+            bind ProcessFinalizeRestaurantDecisionService = java org.pipelineframework.restaurantapproval.finalize_restaurant_decision.service.ProcessFinalizeRestaurantDecisionService
 
             java org.pipelineframework.restaurantapproval.common.domain
               record PlaceRestaurantOrderRequest
@@ -401,7 +401,6 @@ class TplCompilerFrontendTest {
             app "All set" via rest on function
 
             import ./types/allset-types.tpl
-            import java org.productset.app.*
 
             connector actions  = github.actions@1
             connector receipts = pvs.receipts@1
@@ -745,13 +744,19 @@ class TplCompilerFrontendTest {
             module org.pipelineframework.csv
             app "csv-payments" via grpc
 
-            import java org.pipelineframework.csv.service.*
-            import java org.pipelineframework.csv.common.mapper.CsvPaymentFileObjectMapper
-            import java org.pipelineframework.csv.common.mapper.CsvPaymentOutputPublishMapper
-            import java org.pipelineframework.csv.common.mapper.CsvPaymentsInputFileGrpcMapper
-            import java org.pipelineframework.csv.common.mapper.PaymentOutputGrpcMapper
-            import java org.pipelineframework.csv.common.mapper.PaymentRecordRepresentationMapper
-            import java org.pipelineframework.csv.common.mapper.PaymentOutputPersistenceMapper
+            java org.pipelineframework.csv.service
+              bind ProcessCsvPaymentsInputService
+              bind ProcessApprovedPaymentStatusService
+              bind ProcessUnapprovedPaymentStatusService
+              bind ProcessFinalizePaymentOutputService
+
+            java org.pipelineframework.csv.common.mapper
+              bind CsvPaymentFileObjectMapper
+              bind CsvPaymentOutputPublishMapper
+              bind CsvPaymentsInputFileGrpcMapper
+              bind PaymentOutputGrpcMapper
+              bind PaymentRecordRepresentationMapper
+              bind PaymentOutputPersistenceMapper
 
             source csv-payment-files = object.filesystem (
               root     = "../input-csv-file-processing-svc/csv",
@@ -909,5 +914,206 @@ class TplCompilerFrontendTest {
         assertEquals("com.example.stream", loaded.basePackage());
         assertEquals(1, loaded.steps().size());
         assertTrue(loaded.connectors().containsKey("fx-api"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void blockAuthoringWithBindJavaProtocolAliasesAndDottedCapabilitiesLowersCleanly() {
+        String graphqlBlock = """
+            bind <tpf.graphql.GraphQlQueryRequest> = java org.pipelineframework.connector.graphql.GraphQlQueryRequest
+            bind <tpf.graphql.GraphQlMutationRequest> = java org.pipelineframework.connector.graphql.GraphQlMutationRequest
+            bind <tpf.graphql.GraphQlResponse> = java org.pipelineframework.connector.graphql.GraphQlResponse
+            bind <tpf.graphql.GraphQlResult> = java org.pipelineframework.connector.graphql.GraphQlResult
+
+            bind CanonicalizeGraphQlQueryService = java org.pipelineframework.blocks.graphql.CanonicalizeGraphQlQueryService
+            bind CanonicalizeGraphQlMutationService = java org.pipelineframework.blocks.graphql.CanonicalizeGraphQlMutationService
+            bind NormalizeGraphQlResponseService = java org.pipelineframework.blocks.graphql.NormalizeGraphQlResponseService
+
+            pipeline of GraphQlResult: graphql-query
+              canonicalize GraphQlQueryRequest using CanonicalizeGraphQlQueryService
+              query GraphQlQueryRequest using graphql.read/execute.query@1 (capture = [operationKey, variablesJson])
+              normalize GraphQlResponse using NormalizeGraphQlResponseService
+
+            pipeline of GraphQlResult: graphql-mutation
+              canonicalize GraphQlMutationRequest using CanonicalizeGraphQlMutationService
+              command GraphQlMutationRequest using graphql.write/execute.mutation@1
+              normalize GraphQlResponse using NormalizeGraphQlResponseService
+            """;
+
+        TplCompilationResult res = TplCompilerFrontend.compileString("graphql.tpl", graphqlBlock);
+        Map<String, Object> doc = res.document();
+        assertEquals(3, doc.get("version"));
+        assertFalse(doc.containsKey("appName"));
+        assertFalse(doc.containsKey("basePackage"));
+        Map<String, Object> pipelines = (Map<String, Object>) doc.get("pipelines");
+        assertTrue(pipelines.containsKey("graphql-query"));
+        assertTrue(pipelines.containsKey("graphql-mutation"));
+
+        Map<String, Object> queryPipe = (Map<String, Object>) pipelines.get("graphql-query");
+        assertEquals("<tpf.graphql.GraphQlQueryRequest>", queryPipe.get("input"));
+        assertEquals("<tpf.graphql.GraphQlResult>", queryPipe.get("output"));
+        List<Map<String, Object>> querySteps = (List<Map<String, Object>>) queryPipe.get("steps");
+        assertEquals(3, querySteps.size());
+        assertEquals("org.pipelineframework.blocks.graphql.CanonicalizeGraphQlQueryService", querySteps.get(0).get("service"));
+        assertEquals("graphql.read", querySteps.get(1).get("using"));
+        assertEquals("execute.query", querySteps.get(1).get("operation"));
+        assertEquals(1, querySteps.get(1).get("operationVersion"));
+        assertEquals(Map.of("keyFields", List.of("operationKey", "variablesJson")), querySteps.get(1).get("capture"));
+        assertEquals(
+            Map.of(
+                "input", "org.pipelineframework.connector.graphql.GraphQlQueryRequest",
+                "output", "org.pipelineframework.connector.graphql.GraphQlResponse"),
+            querySteps.get(1).get("java"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void blockDocumentExtractionMappingOptionsStepJavaOverrideAndBlockBindingsLowerCleanly() {
+        String docBlock = """
+            java org.pipelineframework.blocks.document
+              record DocumentFile
+                sourceId: string
+                fileName: string
+                contentType: string
+                content: payload_ref
+                mapping file to MaterializedDocument (fields = [sourceId, fileName, contentType, content], maxBytes = 10485760)
+              record ExtractedDocument
+                sourceId: string
+                text: string
+
+            bind ExtractDocumentTextService = java org.pipelineframework.blocks.document.ExtractDocumentTextService
+
+            pipeline of ExtractedDocument: document-text-extraction
+              extract DocumentFile using ExtractDocumentTextService (java = (input = MaterializedDocument, output = ExtractedDocument))
+            """;
+
+        TplCompilationResult docRes = TplCompilerFrontend.compileString("document-text-extraction.tpl", docBlock);
+        Map<String, Object> types = (Map<String, Object>) docRes.document().get("types");
+        Map<String, Object> docFile = (Map<String, Object>) types.get("DocumentFile");
+        Map<String, Object> fileMapping = (Map<String, Object>) ((Map<String, Object>) docFile.get("mappings")).get("file");
+        assertEquals("org.pipelineframework.blocks.document.MaterializedDocument", fileMapping.get("type"));
+        assertEquals(
+            Map.of("fields", List.of("sourceId", "fileName", "contentType", "content"), "maxBytes", 10485760),
+            fileMapping.get("options"));
+        Map<String, Object> pipe = (Map<String, Object>) ((Map<String, Object>) docRes.document().get("pipelines")).get("document-text-extraction");
+        List<Map<String, Object>> steps = (List<Map<String, Object>>) pipe.get("steps");
+        assertEquals(
+            Map.of(
+                "input", "org.pipelineframework.blocks.document.MaterializedDocument",
+                "output", "org.pipelineframework.blocks.document.ExtractedDocument"),
+            steps.get(0).get("java"));
+
+        String consumerApp = """
+            module org.pipelineframework.examples.graphqlproof
+            app "GraphQL Block Proof" via local on compute
+
+            bind GraphQlEffectKeyCommandIdGenerator = java org.pipelineframework.connector.graphql.GraphQlEffectKeyCommandIdGenerator
+            bind GraphQlAgentState = java org.pipelineframework.blocks.graphql.agent.GraphQlAgentState
+            bind GraphQlAgentCompletion = java org.pipelineframework.blocks.graphql.agent.GraphQlAgentCompletion
+
+            connector decision-model = proof.graphql.llm@1 (model = "deterministic-graphql-proof")
+            connector primary-graphql = graphql.smallrye@1 (connection = "primary-graphql")
+
+            use block org.pipelineframework.graphql/graphql-agent
+              bind llm.decide to decision-model
+              bind graphql.read to primary-graphql
+              bind graphql.write to primary-graphql (
+                id = GraphQlEffectKeyCommandIdGenerator,
+                duplicates = return_recorded,
+                policy = (requiredExecutionPosture = AUTOMATED, minimumMachineConfirmation = PROVIDER_ACKNOWLEDGED)
+              )
+
+            pipeline of GraphQlAgentCompletion: main
+              pipeline GraphQlAgentState using graphql-agent terminal
+            """;
+
+        TplCompilationResult appRes = TplCompilerFrontend.compileString("pipeline.tpl", consumerApp);
+        Map<String, Object> blockBindings = (Map<String, Object>) appRes.document().get("blockBindings");
+        Map<String, Object> agentBindings = (Map<String, Object>) blockBindings.get("org.pipelineframework.graphql/graphql-agent");
+        assertEquals(Map.of("using", "decision-model"), agentBindings.get("llm.decide"));
+        assertEquals(Map.of("using", "primary-graphql"), agentBindings.get("graphql.read"));
+        Map<String, Object> writeBind = (Map<String, Object>) agentBindings.get("graphql.write");
+        assertEquals("primary-graphql", writeBind.get("using"));
+        assertEquals("org.pipelineframework.connector.graphql.GraphQlEffectKeyCommandIdGenerator", writeBind.get("commandIdGenerator"));
+        assertEquals("RETURN_RECORDED", writeBind.get("duplicatePolicy"));
+        assertFalse(writeBind.containsKey("kind"));
+
+        // Sibling block pipeline call allowed in Block fragments; `import java` rejected clearly
+        String siblingBlock = """
+            bind ChatState = java org.pipelineframework.blocks.chat.ChatState
+            bind ChatPrompt = java org.pipelineframework.blocks.chat.ChatPrompt
+            pipeline of ChatPrompt: chat-agent
+              pipeline ChatState using chat-context
+            """;
+        TplCompilationResult sibRes = TplCompilerFrontend.compileString("chat-agent.tpl", siblingBlock);
+        assertNotNull(sibRes.document().get("pipelines"));
+
+        TplDiagnosticException ex = assertThrows(TplDiagnosticException.class,
+            () -> TplCompilerFrontend.compileString("bad.tpl", "import java com.acme.Foo\n"));
+        assertTrue(ex.getMessage().contains("bind <Name> = java"), ex.getMessage());
+    }
+
+    @Test
+    void lowersHttpPayloadsAndRepresentationsWithFullTemplateLoaderParity(@TempDir Path tempDir) throws Exception {
+        String tpl = """
+            module org.example
+            app "Payload boundaries" via rest on compute
+
+            representation persistence (dialect = postgresql)
+
+            record InvoiceInput
+              payload_ref: payload_ref
+            record ReceiptOutput
+              payload_ref: payload_ref
+
+            source receipts = object.filesystem (binding = files)
+            publish invoices = object.filesystem (binding = files)
+
+            payload receipt = download receipts (
+              field        = ReceiptOutput.payload_ref,
+              contentTypes = ["application/pdf"],
+              scope        = "receipt.read"
+            )
+
+            payload invoice = upload invoices (
+              canonicalType      = InvoiceInput,
+              referenceField     = payload_ref,
+              contentTypes       = ["application/pdf"],
+              maxBytes           = 1024,
+              authorizationScope = "invoice.write"
+            )
+            """;
+
+        Path tplPath = tempDir.resolve("owned-payload-http-generation.tpl");
+        Files.writeString(tplPath, tpl);
+
+        PipelineTemplateConfig loaded = new PipelineTemplateConfigLoader().load(tplPath);
+        assertEquals("Payload boundaries", loaded.appName());
+        assertEquals("org.example", loaded.basePackage());
+        assertEquals("REST", loaded.transport());
+        assertEquals("COMPUTE", loaded.platform().name());
+        assertEquals(0, loaded.steps().size());
+        assertEquals(Map.of("dialect", "postgresql"),
+            loaded.typeModel().representationProviderConfigurations().get("persistence"));
+        assertEquals(2, loaded.httpPayloads().size());
+
+        var receipt = loaded.httpPayloads().get("receipt");
+        assertNotNull(receipt);
+        assertEquals("ReceiptOutput", receipt.canonicalType());
+        assertEquals("payload_ref", receipt.referenceField());
+        assertEquals("receipt.read", receipt.authorizationScope());
+        assertEquals(List.of("application/pdf"), receipt.contentTypes());
+
+        var invoice = loaded.httpPayloads().get("invoice");
+        assertNotNull(invoice);
+        assertEquals("InvoiceInput", invoice.canonicalType());
+        assertEquals("payload_ref", invoice.referenceField());
+        assertEquals(1024L, invoice.maxBytes());
+        assertEquals("invoice.write", invoice.authorizationScope());
+
+        // Reject invalid payload direction
+        TplDiagnosticException dirEx = assertThrows(TplDiagnosticException.class,
+            () -> TplCompilerFrontend.compileString("bad-payload.tpl", "payload bad = stream files ()\n"));
+        assertTrue(dirEx.getMessage().contains("'upload' or 'download'"), dirEx.getMessage());
     }
 }
