@@ -22,8 +22,8 @@ import java.util.Locale;
 import java.util.Objects;
 
 /**
- * Canonical step-name derivation rules for {@code .tpl}, aligned with TPF's existing
- * {@code Process} prefix and {@code Service}/{@code Reactive} suffix normalisation policies.
+ * Canonical step-name and conventional Java service-class derivation rules for {@code .tpl},
+ * aligned with TPF's historical {@code Process<Verb><Type>Service} naming conventions.
  */
 public final class TplNaming {
 
@@ -33,14 +33,6 @@ public final class TplNaming {
     /**
      * Derives a stable canonical display name from a service class, handler symbol, or operation
      * target when an authored step omits {@code as "..."}.
-     *
-     * <p>For example:
-     * <ul>
-     *   <li>{@code org.example.ProcessValidateOrderRequestService} -&gt; {@code "Validate Order Request"}</li>
-     *   <li>{@code ProcessCreatePendingApprovalReactiveService} -&gt; {@code "Create Pending Approval"}</li>
-     *   <li>{@code scorePayment} -&gt; {@code "Score Payment"}</li>
-     *   <li>{@code execute-approved-actions} -&gt; {@code "Execute Approved Actions"}</li>
-     * </ul>
      *
      * @param rawTarget service FQCN, simple class name, polyglot handler symbol, or operation name
      * @return canonical human-readable step name
@@ -58,7 +50,6 @@ public final class TplNaming {
         }
         int dot = simple.lastIndexOf('.');
         if (dot >= 0 && dot < simple.length() - 1) {
-            // Keep operation names like observe.ci intact when lowercase; strip Java packages when PascalCase
             String tail = simple.substring(dot + 1);
             if (!tail.isEmpty() && Character.isUpperCase(tail.charAt(0))) {
                 simple = tail;
@@ -69,8 +60,78 @@ public final class TplNaming {
     }
 
     /**
+     * Derives a canonical human-readable step name from a {@code <verb> <Type>} step when neither
+     * {@code as "..."} nor an explicit {@code using <ServiceClass>} target is provided.
+     *
+     * <p>Examples:
+     * <ul>
+     *   <li>{@code validate} + {@code Order} -&gt; {@code "Validate Order"}</li>
+     *   <li>{@code process} + {@code ApprovedPaymentStatus} -&gt; {@code "Approved Payment Status"}</li>
+     *   <li>{@code finalize} + {@code RestaurantDecision} -&gt; {@code "Finalize Restaurant Decision"}</li>
+     * </ul>
+     *
+     * @param verb authored step verb
+     * @param inputTypeName simple or protocol canonical input type name
+     * @return canonical human-readable step name
+     */
+    public static String deriveVerbTypeStepName(String verb, String inputTypeName) {
+        Objects.requireNonNull(verb, "verb must not be null");
+        Objects.requireNonNull(inputTypeName, "inputTypeName must not be null");
+        String simpleType = extractSimpleTypeName(inputTypeName);
+        if ("process".equalsIgnoreCase(verb.trim())) {
+            return deriveStepName(simpleType);
+        }
+        String verbWords = deriveStepName(verb);
+        String typeWords = deriveStepName(simpleType);
+        if (verbWords.toLowerCase(Locale.ROOT).endsWith(typeWords.toLowerCase(Locale.ROOT))) {
+            return verbWords;
+        }
+        return verbWords + " " + typeWords;
+    }
+
+    /**
+     * Derives the conventional Java simple service class name for a {@code <verb> <Type>} step
+     * following TPF's historical {@code Process<Verb><Type>Service} convention.
+     *
+     * <p>Examples:
+     * <ul>
+     *   <li>{@code validate} + {@code Order} -&gt; {@code ProcessValidateOrderService}</li>
+     *   <li>{@code process} + {@code ApprovedPaymentStatus} -&gt; {@code ProcessApprovedPaymentStatusService}</li>
+     *   <li>{@code finalize} + {@code RestaurantDecision} -&gt; {@code ProcessFinalizeRestaurantDecisionService}</li>
+     * </ul>
+     *
+     * @param verb authored step verb
+     * @param inputTypeName canonical input type name
+     * @return conventional simple Java class name
+     */
+    public static String conventionalServiceClassName(String verb, String inputTypeName) {
+        Objects.requireNonNull(verb, "verb must not be null");
+        Objects.requireNonNull(inputTypeName, "inputTypeName must not be null");
+        String simpleType = toPascalCase(extractSimpleTypeName(inputTypeName));
+        if ("process".equalsIgnoreCase(verb.trim())) {
+            return "Process" + simpleType + "Service";
+        }
+        String pascalVerb = toPascalCase(verb);
+        if (pascalVerb.endsWith(simpleType)) {
+            return "Process" + pascalVerb + "Service";
+        }
+        return "Process" + pascalVerb + simpleType + "Service";
+    }
+
+    /**
+     * Derives the verb-only conventional Java simple service class name
+     * ({@code Process<Verb>Service}), used when matching explicit Java imports.
+     *
+     * @param verb authored step verb
+     * @return verb-only conventional simple Java class name
+     */
+    public static String verbOnlyServiceClassName(String verb) {
+        Objects.requireNonNull(verb, "verb must not be null");
+        return "Process" + toPascalCase(verb) + "Service";
+    }
+
+    /**
      * Derives a step name for a connector operation such as {@code github} + {@code observe.ci}.
-     * Preserves the connector name even when an operation segment begins with an uppercase letter.
      *
      * @param connectorName connector binding name
      * @param operationName connector operation name
@@ -84,6 +145,36 @@ public final class TplNaming {
             throw new IllegalArgumentException("Connector and operation names must not be blank");
         }
         return formatWords(splitWords(combined), combined);
+    }
+
+    /**
+     * Converts a camelCase, PascalCase, snake_case, or kebab-case identifier to PascalCase.
+     *
+     * @param raw identifier
+     * @return PascalCase string
+     */
+    public static String toPascalCase(String raw) {
+        List<String> words = splitWords(raw);
+        if (words.isEmpty()) {
+            return raw;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String w : words) {
+            sb.append(Character.toUpperCase(w.charAt(0)));
+            if (w.length() > 1) {
+                sb.append(w.substring(1));
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String extractSimpleTypeName(String rawType) {
+        String s = rawType.trim();
+        if (s.startsWith("<") && s.endsWith(">") && s.length() > 2) {
+            s = s.substring(1, s.length() - 1);
+        }
+        int dot = s.lastIndexOf('.');
+        return dot >= 0 && dot < s.length() - 1 ? s.substring(dot + 1) : s;
     }
 
     private static String formatWords(List<String> words, String fallback) {

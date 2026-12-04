@@ -61,7 +61,7 @@ public final class PipelineYamlDocumentLoader {
     private static final Pattern TPL_USE_BLOCK_HEADER = Pattern.compile(
         "^use\\s+block\\s+\\S+");
     private static final Pattern TPL_OTHER_HEADER = Pattern.compile(
-        "^(?:module|app|import|connector|source|publish|aspect|java|record|wrap|alias|union)\\s+[^:]");
+        "^(?:module|app|import|connector|source|publish|plugin|java|record|wrap|alias|union)\\s+[^:]");
 
     /** Load a pipeline YAML or TPL document from a UTF-8 input stream, closing the stream after reading. */
     public Object load(InputStream inputStream) {
@@ -162,8 +162,8 @@ public final class PipelineYamlDocumentLoader {
     }
 
     /**
-     * Matches a complete TPL pipeline declaration header across whitespace and TPL comments:
-     * {@code pipeline <name> : <InputType> -> <OutputType> \{}.
+     * Matches a complete TPL pipeline declaration header:
+     * {@code pipeline of <OutputType>[*]: <name>}.
      */
     private static boolean startsWithTplPipelineHeader(String source, int startIdx) {
         int n = source.length();
@@ -172,37 +172,33 @@ public final class PipelineYamlDocumentLoader {
             return false;
         }
         int afterKeyword = i + "pipeline".length();
-        if (afterKeyword >= n || Character.isLetterOrDigit(source.charAt(afterKeyword))
-            || source.charAt(afterKeyword) == '_' || source.charAt(afterKeyword) == '-') {
+        if (afterKeyword >= n || !Character.isWhitespace(source.charAt(afterKeyword))) {
             return false;
         }
         i = skipWhitespaceAndTplComments(source, afterKeyword);
-        // Pipeline name: [A-Za-z_][A-Za-z0-9_-]*
-        if (i >= n || !(Character.isLetter(source.charAt(i)) || source.charAt(i) == '_')) {
+        if (!source.startsWith("of", i)) {
             return false;
         }
-        i++;
-        while (i < n && (Character.isLetterOrDigit(source.charAt(i)) || source.charAt(i) == '_' || source.charAt(i) == '-')) {
+        int afterOf = i + "of".length();
+        if (afterOf >= n || !Character.isWhitespace(source.charAt(afterOf))) {
+            return false;
+        }
+        i = consumeTplTypeRef(source, afterOf);
+        if (i < 0) {
+            return false;
+        }
+        if (i < n && source.charAt(i) == '*') {
             i++;
         }
         i = skipWhitespaceAndTplComments(source, i);
         if (i >= n || source.charAt(i) != ':') {
             return false;
         }
-        i = consumeTplTypeRef(source, i + 1);
-        if (i < 0) {
+        i = skipWhitespaceAndTplComments(source, i + 1);
+        if (i >= n || !(Character.isLetter(source.charAt(i)) || source.charAt(i) == '_')) {
             return false;
         }
-        i = skipWhitespaceAndTplComments(source, i);
-        if (i + 1 >= n || source.charAt(i) != '-' || source.charAt(i + 1) != '>') {
-            return false;
-        }
-        i = consumeTplTypeRef(source, i + 2);
-        if (i < 0) {
-            return false;
-        }
-        i = skipWhitespaceAndTplComments(source, i);
-        return i < n && source.charAt(i) == '{';
+        return true;
     }
 
     private static int consumeTplTypeRef(String source, int startIdx) {

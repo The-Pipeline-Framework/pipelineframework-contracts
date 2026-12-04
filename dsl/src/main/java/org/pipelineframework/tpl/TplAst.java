@@ -26,16 +26,15 @@ import java.util.Optional;
 import org.pipelineframework.config.source.SourceSpan;
 
 /**
- * Immutable AST records for The Pipeline Language ({@code .tpl}).
+ * Immutable AST records for The Pipeline Language ({@code .tpl}), including Slice 2 pure inline
+ * expressions (ADR-0097) and Slice 3 structured parallel fork-join (ADR-0098).
  */
 public final class TplAst {
 
     private TplAst() {
     }
 
-    /**
-     * Parsed single {@code .tpl} source file.
-     */
+    /** Parsed single {@code .tpl} source file. */
     public record TplFile(
         String resource,
         SourceSpan span,
@@ -46,7 +45,7 @@ public final class TplAst {
         List<ConnectorDecl> connectors,
         List<BoundaryDecl> sources,
         List<BoundaryDecl> publishes,
-        List<AspectDecl> aspects,
+        List<PluginDecl> plugins,
         List<BlockUseDecl> blockUses,
         List<TypeDecl> types,
         List<PipelineDecl> pipelines
@@ -61,14 +60,13 @@ public final class TplAst {
             connectors = List.copyOf(connectors);
             sources = List.copyOf(sources);
             publishes = List.copyOf(publishes);
-            aspects = List.copyOf(aspects);
+            plugins = List.copyOf(plugins);
             blockUses = List.copyOf(blockUses);
             types = List.copyOf(types);
             pipelines = List.copyOf(pipelines);
         }
     }
 
-    /** Application header: {@code app "Name" via rest on function}. */
     public record AppDecl(
         String appName,
         Optional<String> transport,
@@ -77,15 +75,12 @@ public final class TplAst {
     ) {
     }
 
-    /** Relative {@code .tpl} module import: {@code import ./types/github.tpl}. */
     public record ImportDecl(String relativePath, SourceSpan span) {
     }
 
-    /** Java symbol or wildcard import: {@code import java org.productset.app.*}. */
     public record JavaImportDecl(String packageOrClass, boolean wildcard, SourceSpan span) {
     }
 
-    /** Connector binding declaration: {@code connector github = github.publicpulls@1 { ... }}. */
     public record ConnectorDecl(
         String name,
         String provider,
@@ -98,7 +93,6 @@ public final class TplAst {
         }
     }
 
-    /** Source or publish boundary declaration. */
     public record BoundaryDecl(
         String name,
         String kind,
@@ -111,19 +105,17 @@ public final class TplAst {
         }
     }
 
-    /** Aspect declaration: {@code aspect persistence = fqcn { ... }}. */
-    public record AspectDecl(
+    public record PluginDecl(
         String name,
         String implementationClass,
         Map<String, ValueExpr> config,
         SourceSpan span
     ) {
-        public AspectDecl {
+        public PluginDecl {
             config = Collections.unmodifiableMap(new LinkedHashMap<>(config));
         }
     }
 
-    /** Packaged block binding: {@code use block ns/name as alias bind { ... }}. */
     public record BlockUseDecl(
         String qualifiedId,
         Optional<String> alias,
@@ -135,7 +127,6 @@ public final class TplAst {
         }
     }
 
-    /** Canonical type reference inside a field, alias, wrapper, or union variant. */
     public record TypeRef(
         String name,
         boolean protocolContribution,
@@ -143,11 +134,22 @@ public final class TplAst {
         Optional<Integer> minItems,
         Optional<Integer> maxItems,
         boolean nullable,
+        boolean streaming,
         SourceSpan span
     ) {
+        public TypeRef(
+            String name,
+            boolean protocolContribution,
+            boolean repeated,
+            Optional<Integer> minItems,
+            Optional<Integer> maxItems,
+            boolean nullable,
+            SourceSpan span
+        ) {
+            this(name, protocolContribution, repeated, minItems, maxItems, nullable, false, span);
+        }
     }
 
-    /** Record field declaration. */
     public record FieldDecl(
         String name,
         boolean optionalPresence,
@@ -160,8 +162,7 @@ public final class TplAst {
         }
     }
 
-    /** External representation mapping annotation: {@code @mapping(persistence, Entity, via = Mapper)}. */
-    public record MappingAnnotation(
+    public record MappingDecl(
         String surface,
         String targetClass,
         Optional<String> mapperClass,
@@ -169,7 +170,6 @@ public final class TplAst {
     ) {
     }
 
-    /** Sealed canonical v3 type declaration. */
     public sealed interface TypeDecl permits RecordDecl, WrapDecl, AliasDecl, UnionDecl {
         String name();
         Optional<String> javaClass();
@@ -180,7 +180,7 @@ public final class TplAst {
         String name,
         List<FieldDecl> fields,
         Optional<String> javaClass,
-        List<MappingAnnotation> mappings,
+        List<MappingDecl> mappings,
         SourceSpan span
     ) implements TypeDecl {
         public RecordDecl {
@@ -194,7 +194,7 @@ public final class TplAst {
         TypeRef wrappedType,
         Map<String, ValueExpr> constraints,
         Optional<String> javaClass,
-        List<MappingAnnotation> mappings,
+        List<MappingDecl> mappings,
         SourceSpan span
     ) implements TypeDecl {
         public WrapDecl {
@@ -222,25 +222,15 @@ public final class TplAst {
         String name,
         List<UnionVariantDecl> variants,
         Optional<String> javaClass,
-        List<MappingAnnotation> mappings,
+        List<MappingDecl> mappings,
         SourceSpan span
     ) implements TypeDecl {
         public UnionDecl {
             variants = List.copyOf(variants);
             mappings = mappings == null ? List.of() : List.copyOf(mappings);
         }
-
-        public UnionDecl(
-            String name,
-            List<UnionVariantDecl> variants,
-            Optional<String> javaClass,
-            SourceSpan span
-        ) {
-            this(name, variants, javaClass, List.of(), span);
-        }
     }
 
-    /** Physical input or output boundary attached to {@code pipeline main}. */
     public record PipelineBoundary(
         String kind,
         String target,
@@ -254,85 +244,90 @@ public final class TplAst {
         }
     }
 
-    /** Pipeline definition ({@code main} for root, any other name for nested/block definitions). */
     public record PipelineDecl(
         String name,
-        TypeRef inputType,
         TypeRef outputType,
+        List<PluginRef> ingressPlugins,
         Optional<PipelineBoundary> inputBoundary,
         Optional<PipelineBoundary> outputBoundary,
         FlowChain flow,
         SourceSpan span
     ) {
+        public PipelineDecl {
+            ingressPlugins = List.copyOf(ingressPlugins);
+        }
     }
 
-    /** Ordered sequence of chained {@code .} stages. */
+    public record PluginRef(String pluginName, SourceSpan span) {
+    }
+
     public record FlowChain(List<Stage> stages, SourceSpan span) {
         public FlowChain {
             stages = List.copyOf(stages);
         }
     }
 
-    /** Stage inside a {@link FlowChain}. */
-    public sealed interface Stage permits StepStage, MatchStage, ProjectStage, RouteStage, GuardStage, ParallelStage {
+    public sealed interface Stage
+        permits StepStage, MatchStage, ProjectStage, RouteStage, GuardStage, ParallelStage {
+        Optional<TypeRef> inputType();
         SourceSpan span();
     }
 
-    /** Mutiny-style step verbs supported in Slice 1. */
-    public enum StepVerb {
-        MAP,
-        TAP,
-        FLAT_MAP,
-        REDUCE,
-        STREAM,
+    public enum StepKind {
+        STEP,
         QUERY,
-        QUERY_STREAM,
         COMMAND,
-        DYNAMIC,
-        CALL,
-        RECURSE
+        PIPELINE,
+        DYNAMIC
     }
 
-    /** Single authored operation, connector call, nested pipeline call, or self-recursion stage. */
     public record StepStage(
-        StepVerb verb,
-        Optional<String> target,
+        StepKind kind,
+        String verb,
+        Optional<TypeRef> inputType,
+        Optional<String> usingTarget,
         Optional<String> connectorName,
         Optional<String> operationName,
         Optional<Integer> operationVersion,
-        Map<String, ValueExpr> namedArgs,
-        Optional<TypeRef> explicitOutputType,
+        Optional<String> viaMapper,
+        List<PluginRef> plugins,
+        Map<String, ValueExpr> params,
         List<StepModifier> modifiers,
         Optional<String> explicitName,
+        boolean terminal,
         SourceSpan span
     ) implements Stage {
         public StepStage {
-            namedArgs = Collections.unmodifiableMap(new LinkedHashMap<>(namedArgs));
+            plugins = List.copyOf(plugins);
+            params = Collections.unmodifiableMap(new LinkedHashMap<>(params));
             modifiers = List.copyOf(modifiers);
         }
     }
 
-    /** Exhaustive structural union match stage. */
     public record MatchStage(
-        Optional<String> explicitTargetUnion,
+        TypeRef matchType,
+        Optional<TypeRef> explicitTargetUnion,
         List<MatchArm> arms,
         SourceSpan span
     ) implements Stage {
         public MatchStage {
             arms = List.copyOf(arms);
         }
+
+        @Override
+        public Optional<TypeRef> inputType() {
+            return Optional.of(matchType);
+        }
     }
 
-    /** Single arm inside a {@link MatchStage}. */
     public record MatchArm(
         String variantName,
-        Optional<String> bindingName,
+        Optional<TypeRef> explicitOutputType,
         ArmBody body,
         SourceSpan span
     ) {
     }
 
-    /** Body of a {@link MatchArm}. */
     public sealed interface ArmBody permits BypassArm, FlowArm, TerminalArm {
         SourceSpan span();
     }
@@ -346,37 +341,123 @@ public final class TplAst {
     public record TerminalArm(Optional<FlowChain> flow, SourceSpan span) implements ArmBody {
     }
 
-    /** Postfix modifier attached to a {@link StepStage}. */
-    public sealed interface StepModifier
-        permits CaptureModifier, AwaitModifier, AspectModifier, MapperModifier, TerminalModifier {
+    /**
+     * Inline pure projection or list-to-stream explode stage (ADR-0097):
+     * {@code <verb> <InputType>[*]: <PureExpr>}.
+     */
+    public record ProjectStage(
+        String verb,
+        Optional<TypeRef> inputType,
+        ExprAst body,
+        List<PluginRef> plugins,
+        List<StepModifier> modifiers,
+        Optional<String> explicitName,
+        boolean terminal,
+        SourceSpan span
+    ) implements Stage {
+        public ProjectStage {
+            plugins = List.copyOf(plugins);
+            modifiers = List.copyOf(modifiers);
+        }
+    }
+
+    /**
+     * Inline pure total routing stage (ADR-0097):
+     * {@code route <InputType>[*] [to <TargetUnion>]} with indented {@code when ...:} and {@code otherwise:}.
+     */
+    public record RouteStage(
+        Optional<TypeRef> inputType,
+        Optional<TypeRef> explicitTargetType,
+        List<RouteBranch> branches,
+        ExprAst otherwise,
+        List<PluginRef> plugins,
+        List<StepModifier> modifiers,
+        Optional<String> explicitName,
+        boolean terminal,
+        SourceSpan span
+    ) implements Stage {
+        public RouteStage {
+            branches = List.copyOf(branches);
+            plugins = List.copyOf(plugins);
+            modifiers = List.copyOf(modifiers);
+        }
+    }
+
+    /** Conditional branch inside {@link RouteStage} or {@link WhenExprAst}. */
+    public record RouteBranch(ExprAst condition, ExprAst result, SourceSpan span) {
+    }
+
+    /**
+     * Inline pure guard / item-reject stage (ADR-0097):
+     * {@code guard <InputType>[*] (when = <pred>, code = "...", reason = <expr>)}.
+     */
+    public record GuardStage(
+        Optional<TypeRef> inputType,
+        ExprAst predicate,
+        String rejectCode,
+        ExprAst rejectReason,
+        List<PluginRef> plugins,
+        List<StepModifier> modifiers,
+        Optional<String> explicitName,
+        boolean terminal,
+        SourceSpan span
+    ) implements Stage {
+        public GuardStage {
+            plugins = List.copyOf(plugins);
+            modifiers = List.copyOf(modifiers);
+        }
+    }
+
+    /**
+     * Structured single-engine parallel fork-join stage (ADR-0098):
+     * {@code parallel <InputType>} + indented arms + optional {@code join <JoinType>}.
+     */
+    public record ParallelStage(
+        TypeRef parallelInputType,
+        Optional<TypeRef> explicitJoinType,
+        List<ParallelArm> arms,
+        List<PluginRef> plugins,
+        Optional<String> explicitName,
+        boolean terminal,
+        SourceSpan span
+    ) implements Stage {
+        public ParallelStage {
+            arms = List.copyOf(arms);
+            plugins = List.copyOf(plugins);
+        }
+
+        @Override
+        public Optional<TypeRef> inputType() {
+            return Optional.of(parallelInputType);
+        }
+    }
+
+    /** Single named arm inside {@link ParallelStage}: {@code armName [of ArmOutput]: ...}. */
+    public record ParallelArm(
+        String armName,
+        Optional<TypeRef> explicitOutputType,
+        FlowChain flow,
+        SourceSpan span
+    ) {
+    }
+
+    public sealed interface StepModifier permits AwaitModifier {
         SourceSpan span();
     }
 
-    public record CaptureModifier(List<String> keyFields, SourceSpan span) implements StepModifier {
-        public CaptureModifier {
-            keyFields = List.copyOf(keyFields);
-        }
-    }
-
-    public record AwaitModifier(Map<String, ValueExpr> args, SourceSpan span) implements StepModifier {
+    public record AwaitModifier(
+        Optional<TypeRef> immediateType,
+        Map<String, ValueExpr> params,
+        SourceSpan span
+    ) implements StepModifier {
         public AwaitModifier {
-            args = Collections.unmodifiableMap(new LinkedHashMap<>(args));
+            params = Collections.unmodifiableMap(new LinkedHashMap<>(params));
         }
     }
 
-    public record AspectModifier(boolean before, String aspectName, SourceSpan span) implements StepModifier {
-    }
-
-    public record MapperModifier(boolean inbound, String mapperRef, SourceSpan span) implements StepModifier {
-    }
-
-    public record TerminalModifier(SourceSpan span) implements StepModifier {
-    }
-
-    /** Structured configuration and argument literal values. */
     public sealed interface ValueExpr
         permits StringVal, IncludeVal, BoolVal, IntVal, DecimalVal, DurationVal,
-                IdentVal, ListVal, MapVal, CallVal, PipeVal, InlineProjectorVal {
+                IdentVal, ListVal, MapVal, CallVal, CompletionVal, InlineProjectorVal {
         SourceSpan span();
     }
 
@@ -425,11 +506,19 @@ public final class TplAst {
         }
     }
 
-    public record PipeVal(ValueExpr left, ValueExpr right, SourceSpan span) implements ValueExpr {
+    public record CompletionVal(
+        String payloadType,
+        String projectorRef,
+        SourceSpan span
+    ) implements ValueExpr {
     }
 
-    /** Inline pure completion projector inside {@code .await(completion = Answer |> (pending, answer) => ...)}. */
+    /**
+     * Inline {@code await} completion projector (ADR-0097):
+     * {@code completion = <PayloadType> using <PureExpr>} (with implicit {@code pending} and {@code answer}).
+     */
     public record InlineProjectorVal(
+        String payloadType,
         String pendingParam,
         String answerParam,
         ExprAst body,
@@ -437,86 +526,13 @@ public final class TplAst {
     ) implements ValueExpr {
     }
 
-    /** Pure inline record projection stage: {@code .project (-> TargetRecord)? { field = expr, ... }}. */
-    public record ProjectStage(
-        String inputParam,
-        Optional<String> explicitOutputType,
-        Map<String, ExprAst> fields,
-        Optional<String> explicitName,
-        List<StepModifier> modifiers,
-        SourceSpan span
-    ) implements Stage {
-        public ProjectStage {
-            fields = Collections.unmodifiableMap(new LinkedHashMap<>(fields));
-            modifiers = List.copyOf(modifiers);
-        }
-    }
+    // -------------------------------------------------------------------------
+    // Pure Inline Expression AST (Slice 2, ADR-0097)
+    // -------------------------------------------------------------------------
 
-    /** Conditional arm inside {@link RouteStage} or {@link WhenExprAst}. */
-    public record RouteBranch(
-        ExprAst condition,
-        ExprAst result,
-        SourceSpan span
-    ) {
-    }
-
-    /** Total conditional routing stage: {@code .route -> TargetUnion { when ... => ... otherwise => ... }}. */
-    public record RouteStage(
-        String inputParam,
-        Optional<String> explicitOutputType,
-        List<RouteBranch> branches,
-        ExprAst otherwise,
-        Optional<String> explicitName,
-        List<StepModifier> modifiers,
-        SourceSpan span
-    ) implements Stage {
-        public RouteStage {
-            branches = List.copyOf(branches);
-            modifiers = List.copyOf(modifiers);
-        }
-    }
-
-    /** Pure inline guard stage: {@code .guard(predicate, reject = { code: "...", reason: expr })}. */
-    public record GuardStage(
-        String inputParam,
-        ExprAst predicate,
-        String rejectCode,
-        ExprAst rejectReason,
-        Optional<String> explicitName,
-        List<StepModifier> modifiers,
-        SourceSpan span
-    ) implements Stage {
-        public GuardStage {
-            modifiers = List.copyOf(modifiers);
-        }
-    }
-
-    /** Single named arm inside {@link ParallelStage}. */
-    public record ParallelArm(
-        String armName,
-        FlowChain flow,
-        SourceSpan span
-    ) {
-    }
-
-    /** Structured single-engine parallel fork-join stage: {@code .par (-> TargetRecord)? { arm1 = ..., arm2 = ... }}. */
-    public record ParallelStage(
-        Optional<String> explicitOutputType,
-        List<ParallelArm> arms,
-        Optional<String> explicitName,
-        List<StepModifier> modifiers,
-        SourceSpan span
-    ) implements Stage {
-        public ParallelStage {
-            arms = List.copyOf(arms);
-            modifiers = List.copyOf(modifiers);
-        }
-    }
-
-    /** Untyped source AST for pure inline expressions (ADR-0097). */
-    public sealed interface ExprAst permits
-        VarExpr, FieldExpr, StringExpr, IntExpr, DecimalExpr, BoolExpr, NullExpr, AbsentExpr,
-        CoalesceExpr, UnaryExpr, BinaryExpr, CallExpr, RecordExpr, VariantExpr, WhenExprAst {
+    public sealed interface ExprAst
+        permits VarExpr, FieldExpr, StringExpr, IntExpr, DecimalExpr, BoolExpr, NullExpr, AbsentExpr,
+                CoalesceExpr, UnaryExpr, BinaryExpr, CallExpr, RecordExpr, VariantExpr, WhenExprAst {
         SourceSpan span();
     }
 
@@ -532,7 +548,7 @@ public final class TplAst {
     public record IntExpr(long value, SourceSpan span) implements ExprAst {
     }
 
-    public record DecimalExpr(java.math.BigDecimal value, SourceSpan span) implements ExprAst {
+    public record DecimalExpr(String value, SourceSpan span) implements ExprAst {
     }
 
     public record BoolExpr(boolean value, SourceSpan span) implements ExprAst {

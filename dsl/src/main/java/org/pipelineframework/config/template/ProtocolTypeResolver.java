@@ -60,7 +60,125 @@ final class ProtocolTypeResolver {
                 (left, right) -> { throw new IllegalStateException("duplicate callable alias: " + left.alias()); },
                 LinkedHashMap::new)), step.modelInputExcludes(), step.callContext(),
             step.deferredOperationOutputTypeName().map(this::normalizeNullableContract), step.paging(),
-            step.inlineExpression(), step.parallel());
+            step.inlineExpression().map(this::normalizeInlineStep),
+            step.parallel().map(this::normalizeParallel));
+    }
+
+    private org.pipelineframework.config.expression.InlineStepContract normalizeInlineStep(
+        org.pipelineframework.config.expression.InlineStepContract contract
+    ) {
+        String resolvedIn = normalizeContract(contract.inputTypeName());
+        String resolvedOut = normalizeContract(contract.outputTypeName());
+        org.pipelineframework.config.expression.PureExpr resolvedBody = normalizePureExpr(contract.body());
+        Optional<org.pipelineframework.config.expression.InlineRejectSpec> resolvedReject = contract.rejectSpec()
+            .map(r -> new org.pipelineframework.config.expression.InlineRejectSpec(r.code(), normalizePureExpr(r.reason())));
+        if (resolvedIn.equals(contract.inputTypeName())
+            && resolvedOut.equals(contract.outputTypeName())
+            && resolvedBody.equals(contract.body())
+            && resolvedReject.equals(contract.rejectSpec())) {
+            return contract;
+        }
+        return org.pipelineframework.config.expression.InlineStepContract.of(
+            contract.kind(), contract.inputParam(), resolvedIn, resolvedOut, resolvedBody, resolvedReject);
+    }
+
+    private org.pipelineframework.config.expression.PureExpr normalizePureExpr(
+        org.pipelineframework.config.expression.PureExpr expr
+    ) {
+        return switch (expr) {
+            case org.pipelineframework.config.expression.PureExpr.RecordConstruct r -> {
+                Map<String, org.pipelineframework.config.expression.PureExpr> fields = new LinkedHashMap<>();
+                r.fields().forEach((k, v) -> fields.put(k, normalizePureExpr(v)));
+                yield new org.pipelineframework.config.expression.PureExpr.RecordConstruct(normalizeContract(r.typeName()), fields);
+            }
+            case org.pipelineframework.config.expression.PureExpr.UnionConstruct u ->
+                new org.pipelineframework.config.expression.PureExpr.UnionConstruct(
+                    normalizeContract(u.unionTypeName()), u.discriminator(), normalizePureExpr(u.value()));
+            case org.pipelineframework.config.expression.PureExpr.WrapperConstruct w ->
+                new org.pipelineframework.config.expression.PureExpr.WrapperConstruct(
+                    normalizeContract(w.wrapperTypeName()), normalizePureExpr(w.value()));
+            case org.pipelineframework.config.expression.PureExpr.FieldAccess f ->
+                new org.pipelineframework.config.expression.PureExpr.FieldAccess(normalizePureExpr(f.target()), f.field());
+            case org.pipelineframework.config.expression.PureExpr.PresenceCheck p ->
+                new org.pipelineframework.config.expression.PureExpr.PresenceCheck(normalizePureExpr(p.target()), p.kind());
+            case org.pipelineframework.config.expression.PureExpr.Coalesce c ->
+                new org.pipelineframework.config.expression.PureExpr.Coalesce(normalizePureExpr(c.primary()), normalizePureExpr(c.fallback()));
+            case org.pipelineframework.config.expression.PureExpr.UnaryOp u ->
+                new org.pipelineframework.config.expression.PureExpr.UnaryOp(u.op(), normalizePureExpr(u.operand()));
+            case org.pipelineframework.config.expression.PureExpr.BinaryOp b ->
+                new org.pipelineframework.config.expression.PureExpr.BinaryOp(b.op(), normalizePureExpr(b.left()), normalizePureExpr(b.right()));
+            case org.pipelineframework.config.expression.PureExpr.DecimalDivide d ->
+                new org.pipelineframework.config.expression.PureExpr.DecimalDivide(
+                    normalizePureExpr(d.numerator()), normalizePureExpr(d.denominator()), d.scale(), d.roundingMode());
+            case org.pipelineframework.config.expression.PureExpr.WhenExpr w ->
+                new org.pipelineframework.config.expression.PureExpr.WhenExpr(
+                    w.branches().stream()
+                        .map(b -> new org.pipelineframework.config.expression.PureExpr.WhenBranch(
+                            normalizePureExpr(b.condition()), normalizePureExpr(b.result())))
+                        .toList(),
+                    normalizePureExpr(w.otherwise()));
+            case org.pipelineframework.config.expression.PureExpr.BuiltinCall b ->
+                new org.pipelineframework.config.expression.PureExpr.BuiltinCall(
+                    b.builtin(), b.args().stream().map(this::normalizePureExpr).toList());
+            default -> expr;
+        };
+    }
+
+    private org.pipelineframework.config.parallel.ParallelForkJoinContract normalizeParallel(
+        org.pipelineframework.config.parallel.ParallelForkJoinContract contract
+    ) {
+        String resolvedIn = normalizeContract(contract.inputTypeName());
+        String resolvedJoin = normalizeContract(contract.joinTypeName());
+        boolean changed = !resolvedIn.equals(contract.inputTypeName()) || !resolvedJoin.equals(contract.joinTypeName());
+        List<org.pipelineframework.config.parallel.ParallelArmContract> resolvedArms = new ArrayList<>(contract.arms().size());
+        for (org.pipelineframework.config.parallel.ParallelArmContract arm : contract.arms()) {
+            String armIn = normalizeContract(arm.inputTypeName());
+            String armOut = normalizeContract(arm.outputTypeName());
+            List<Map<String, Object>> resolvedArmSteps = new ArrayList<>(arm.steps().size());
+            boolean armChanged = !armIn.equals(arm.inputTypeName()) || !armOut.equals(arm.outputTypeName());
+            for (Map<String, Object> rawStep : arm.steps()) {
+                Map<String, Object> normalizedStep = normalizeArmStepMap(rawStep);
+                if (!normalizedStep.equals(rawStep)) {
+                    armChanged = true;
+                }
+                resolvedArmSteps.add(normalizedStep);
+            }
+            if (armChanged) {
+                changed = true;
+                resolvedArms.add(new org.pipelineframework.config.parallel.ParallelArmContract(
+                    arm.armName(), arm.armStepId(), armIn, armOut, resolvedArmSteps));
+            } else {
+                resolvedArms.add(arm);
+            }
+        }
+        if (!changed) {
+            return contract;
+        }
+        return org.pipelineframework.config.parallel.ParallelForkJoinContract.of(
+            contract.stepName(), resolvedIn, resolvedJoin, contract.syntheticJoin(), resolvedArms);
+    }
+
+    private Map<String, Object> normalizeArmStepMap(Map<String, Object> rawStep) {
+        Map<String, Object> out = new LinkedHashMap<>(rawStep);
+        if (out.get("input") instanceof String in) {
+            out.put("input", normalizeContract(in));
+        }
+        if (out.get("output") instanceof String output) {
+            out.put("output", normalizeContract(output));
+        }
+        if (out.get("accepts") instanceof List<?> acceptsList) {
+            List<Object> resolvedAccepts = new ArrayList<>(acceptsList.size());
+            for (Object item : acceptsList) {
+                resolvedAccepts.add(item instanceof String s ? normalizeContract(s) : item);
+            }
+            out.put("accepts", List.copyOf(resolvedAccepts));
+        }
+        if (out.get("inlineExpression") instanceof Map<?, ?> exprMap) {
+            var decoded = org.pipelineframework.config.expression.PureExprCanonicalizer.fromStepMap(exprMap);
+            var normalized = normalizeInlineStep(decoded);
+            out.put("inlineExpression", org.pipelineframework.config.expression.PureExprCanonicalizer.toMap(normalized));
+        }
+        return Collections.unmodifiableMap(out);
     }
 
     private String normalizeNullableContract(String contract) {

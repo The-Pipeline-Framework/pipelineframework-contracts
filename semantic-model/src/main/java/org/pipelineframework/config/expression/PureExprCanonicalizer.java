@@ -179,11 +179,20 @@ public final class PureExprCanonicalizer {
                 BinaryOperator.valueOf(requireString(map, "op")),
                 fromMap(requireMap(map, "left")),
                 fromMap(requireMap(map, "right")));
-            case "decimalDivide" -> new DecimalDivide(
-                fromMap(requireMap(map, "numerator")),
-                fromMap(requireMap(map, "denominator")),
-                (int) requireLong(map, "scale"),
-                RoundingMode.valueOf(requireString(map, "roundingMode")));
+            case "decimalDivide" -> {
+                long rawScale = requireLong(map, "scale");
+                int scale;
+                try {
+                    scale = Math.toIntExact(rawScale);
+                } catch (ArithmeticException overflow) {
+                    throw new IllegalArgumentException("decimalDivide scale out of 32-bit int range: " + rawScale, overflow);
+                }
+                yield new DecimalDivide(
+                    fromMap(requireMap(map, "numerator")),
+                    fromMap(requireMap(map, "denominator")),
+                    scale,
+                    RoundingMode.valueOf(requireString(map, "roundingMode")));
+            }
             case "record" -> {
                 Map<?, ?> rawFields = requireMap(map, "fields");
                 Map<String, PureExpr> fields = new LinkedHashMap<>();
@@ -271,16 +280,25 @@ public final class PureExprCanonicalizer {
         String outputTypeName = requireString(map, "outputTypeName");
         PureExpr body = fromMap(requireMap(map, "body"));
         Optional<InlineRejectSpec> rejectSpec = Optional.empty();
-        if (map.get("reject") instanceof Map<?, ?> rejectMap) {
+        if (map.containsKey("reject") && map.get("reject") != null) {
+            Object rawReject = map.get("reject");
+            if (!(rawReject instanceof Map<?, ?> rejectMap)) {
+                throw new IllegalArgumentException("Inline expression 'reject' must be a map");
+            }
             rejectSpec = Optional.of(new InlineRejectSpec(
                 requireString(rejectMap, "code"),
                 fromMap(requireMap(rejectMap, "reason"))));
         }
         String computed = fingerprintStep(kind, inputParam, inputTypeName, outputTypeName, body, rejectSpec);
-        Object supplied = map.get("canonicalFingerprint");
-        if (supplied instanceof String s && !s.isBlank() && !s.equals(computed)) {
-            throw new IllegalArgumentException(
-                "Inline expression fingerprint mismatch: expected " + computed + " but found " + s);
+        if (map.containsKey("canonicalFingerprint") && map.get("canonicalFingerprint") != null) {
+            Object supplied = map.get("canonicalFingerprint");
+            if (!(supplied instanceof String s) || s.isBlank()) {
+                throw new IllegalArgumentException("Inline expression 'canonicalFingerprint' must be a non-blank string");
+            }
+            if (!s.equals(computed)) {
+                throw new IllegalArgumentException(
+                    "Inline expression fingerprint mismatch: expected " + computed + " but found " + s);
+            }
         }
         return new InlineStepContract(kind, inputParam, inputTypeName, outputTypeName, body, rejectSpec, computed);
     }
@@ -320,10 +338,15 @@ public final class PureExprCanonicalizer {
         PureExpr body = fromMap(requireMap(map, "body"));
         String computed = fingerprintProjector(
             pendingParam, answerParam, pendingTypeName, answerTypeName, outputTypeName, body);
-        Object supplied = map.get("canonicalFingerprint");
-        if (supplied instanceof String s && !s.isBlank() && !s.equals(computed)) {
-            throw new IllegalArgumentException(
-                "Inline await projector fingerprint mismatch: expected " + computed + " but found " + s);
+        if (map.containsKey("canonicalFingerprint") && map.get("canonicalFingerprint") != null) {
+            Object supplied = map.get("canonicalFingerprint");
+            if (!(supplied instanceof String s) || s.isBlank()) {
+                throw new IllegalArgumentException("Inline await projector 'canonicalFingerprint' must be a non-blank string");
+            }
+            if (!s.equals(computed)) {
+                throw new IllegalArgumentException(
+                    "Inline await projector fingerprint mismatch: expected " + computed + " but found " + s);
+            }
         }
         return new InlineAwaitProjectorContract(
             pendingParam, answerParam, pendingTypeName, answerTypeName, outputTypeName, body, computed);
@@ -432,6 +455,20 @@ public final class PureExprCanonicalizer {
             sb.append(bd.toPlainString());
             return;
         }
+        if (value instanceof Double d) {
+            if (!Double.isFinite(d)) {
+                throw new IllegalArgumentException("Non-finite floating-point value is not valid in canonical JSON: " + d);
+            }
+            sb.append(d);
+            return;
+        }
+        if (value instanceof Float f) {
+            if (!Float.isFinite(f)) {
+                throw new IllegalArgumentException("Non-finite floating-point value is not valid in canonical JSON: " + f);
+            }
+            sb.append(f);
+            return;
+        }
         if (value instanceof Number n) {
             sb.append(n);
             return;
@@ -482,7 +519,18 @@ public final class PureExprCanonicalizer {
                 case '\r' -> sb.append("\\r");
                 case '\t' -> sb.append("\\t");
                 default -> {
-                    if (c < 0x20) {
+                    if (Character.isHighSurrogate(c)) {
+                        if (i + 1 >= s.length() || !Character.isLowSurrogate(s.charAt(i + 1))) {
+                            throw new IllegalArgumentException(
+                                "Unpaired high surrogate U+" + Integer.toHexString(c).toUpperCase(java.util.Locale.ROOT)
+                                    + " is not valid in canonical UTF-8 JSON");
+                        }
+                        sb.append(c).append(s.charAt(++i));
+                    } else if (Character.isLowSurrogate(c)) {
+                        throw new IllegalArgumentException(
+                            "Unpaired low surrogate U+" + Integer.toHexString(c).toUpperCase(java.util.Locale.ROOT)
+                                + " is not valid in canonical UTF-8 JSON");
+                    } else if (c < 0x20) {
                         sb.append(String.format("\\u%04x", (int) c));
                     } else {
                         sb.append(c);
@@ -529,8 +577,43 @@ public final class PureExprCanonicalizer {
 
     private static long requireLong(Map<?, ?> map, String key) {
         Object val = map.get(key);
-        if (val instanceof Number n) {
-            return n.longValue();
+        if (val instanceof Byte || val instanceof Short || val instanceof Integer || val instanceof Long) {
+            return ((Number) val).longValue();
+        }
+        if (val instanceof java.math.BigInteger bi) {
+            try {
+                return bi.longValueExact();
+            } catch (ArithmeticException overflow) {
+                throw new IllegalArgumentException("Integer property '" + key + "' out of 64-bit signed range: " + bi, overflow);
+            }
+        }
+        if (val instanceof BigDecimal bd) {
+            try {
+                return bd.longValueExact();
+            } catch (ArithmeticException err) {
+                throw new IllegalArgumentException(
+                    "Property '" + key + "' must be an exact 64-bit integer, got: " + bd.toPlainString(), err);
+            }
+        }
+        if (val instanceof Double d) {
+            if (!Double.isFinite(d)) {
+                throw new IllegalArgumentException("Property '" + key + "' must be a finite integer, got: " + d);
+            }
+            try {
+                return BigDecimal.valueOf(d).longValueExact();
+            } catch (ArithmeticException err) {
+                throw new IllegalArgumentException("Property '" + key + "' must be an exact 64-bit integer, got: " + d, err);
+            }
+        }
+        if (val instanceof Float f) {
+            if (!Float.isFinite(f)) {
+                throw new IllegalArgumentException("Property '" + key + "' must be a finite integer, got: " + f);
+            }
+            try {
+                return BigDecimal.valueOf(f.doubleValue()).longValueExact();
+            } catch (ArithmeticException err) {
+                throw new IllegalArgumentException("Property '" + key + "' must be an exact 64-bit integer, got: " + f, err);
+            }
         }
         if (val instanceof String s) {
             return Long.parseLong(s.trim());

@@ -16,6 +16,7 @@
 
 package org.pipelineframework.tpl;
 
+import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -70,14 +71,6 @@ final class TplExprTypeChecker {
         this.typesByName = Objects.requireNonNull(typesByName, "typesByName must not be null");
     }
 
-    /**
-     * Type-checks an expression against an environment of bound variables and an optional expected canonical type.
-     *
-     * @param ast parsed source expression
-     * @param env map of variable names to their canonical type names
-     * @param expectedType optional expected canonical type name (resolved through aliases)
-     * @return verified {@link TypedExpr}
-     */
     TypedExpr check(ExprAst ast, Map<String, String> env, Optional<String> expectedType) {
         Map<String, ResolvedType> resolvedEnv = new LinkedHashMap<>();
         env.forEach((k, v) -> resolvedEnv.put(k, ResolvedType.required(resolveAlias(v))));
@@ -85,24 +78,6 @@ final class TplExprTypeChecker {
         return checkExpr(ast, resolvedEnv, Set.of(), expected);
     }
 
-    /**
-     * Type-checks a top-level record projection block ({@code .project}).
-     */
-    PureExpr checkRecordProjection(
-        String targetRecordName,
-        Map<String, ExprAst> fields,
-        Map<String, String> env,
-        SourceSpan span
-    ) {
-        String resolvedTarget = resolveAlias(targetRecordName);
-        Map<String, ResolvedType> resolvedEnv = new LinkedHashMap<>();
-        env.forEach((k, v) -> resolvedEnv.put(k, ResolvedType.required(resolveAlias(v))));
-        return checkRecordConstruction(resolvedTarget, fields, resolvedEnv, Set.of(), span).expr();
-    }
-
-    /**
-     * Type-checks a top-level total conditional routing block ({@code .route}).
-     */
     PureExpr checkRoute(
         String targetTypeName,
         List<RouteBranch> branches,
@@ -114,7 +89,14 @@ final class TplExprTypeChecker {
         Map<String, ResolvedType> resolvedEnv = new LinkedHashMap<>();
         env.forEach((k, v) -> resolvedEnv.put(k, ResolvedType.required(resolveAlias(v))));
         WhenExprAst syntheticWhen = new WhenExprAst(branches, otherwise, span);
-        return checkWhen(syntheticWhen, resolvedEnv, Set.of(), Optional.of(ResolvedType.required(resolvedTarget))).expr();
+        TypedExpr result = checkWhen(syntheticWhen, resolvedEnv, Set.of(), Optional.of(ResolvedType.required(resolvedTarget)));
+        requireConcrete(result.type(), span, "route result");
+        if (result.type().repeated()) {
+            throw new TplDiagnosticException(span,
+                "route must produce a single non-repeated '" + resolvedTarget + "' value");
+        }
+        validateAssignableBase(result.type(), ResolvedType.required(resolvedTarget), span, "route result");
+        return result.expr();
     }
 
     private TypedExpr checkExpr(
@@ -131,9 +113,13 @@ final class TplExprTypeChecker {
                 String scalar = expected.map(ResolvedType::baseType)
                     .filter(t -> "int32".equals(t) || "int64".equals(t))
                     .orElse("int64");
+                if ("int32".equals(scalar) && (i.value() < Integer.MIN_VALUE || i.value() > Integer.MAX_VALUE)) {
+                    throw new TplDiagnosticException(i.span(),
+                        "Integer literal " + i.value() + " is out of signed 32-bit int32 range");
+                }
                 yield new TypedExpr(new IntLit(i.value()), ResolvedType.required(scalar));
             }
-            case DecimalExpr d -> new TypedExpr(new DecimalLit(d.value()), ResolvedType.required("decimal"));
+            case DecimalExpr d -> new TypedExpr(new DecimalLit(new BigDecimal(d.value())), ResolvedType.required("decimal"));
             case BoolExpr b -> new TypedExpr(new BoolLit(b.value()), ResolvedType.required("bool"));
             case NullExpr ignored -> new TypedExpr(new NullLit(), new ResolvedType(NULL_SENTINEL, false, false, true));
             case AbsentExpr ignored -> new TypedExpr(new AbsentLit(), new ResolvedType(ABSENT_SENTINEL, false, true, false));
@@ -219,14 +205,21 @@ final class TplExprTypeChecker {
         if (primary.type().repeated() != fallback.type().repeated()) {
             throw new TplDiagnosticException(c.span(), "Cannot coalesce repeated list with scalar/record value");
         }
+        // When primary cannot be null or absent, fallback cannot run; preserve primary's required non-null presence.
+        boolean resultOpt = primary.type().mayBeAbsentOrNull() && fallback.type().optionalPresence();
+        boolean resultNull = primary.type().mayBeAbsentOrNull() && fallback.type().nullable();
         return new TypedExpr(
             new Coalesce(primary.expr(), fallback.expr()),
-            new ResolvedType(unifiedBase, primary.type().repeated(), fallback.type().optionalPresence(), fallback.type().nullable()));
+            new ResolvedType(unifiedBase, primary.type().repeated(), resultOpt, resultNull));
     }
 
     private TypedExpr checkUnary(UnaryExpr u, Map<String, ResolvedType> env, Set<String> narrowedPaths) {
         TypedExpr operand = checkExpr(u.operand(), env, narrowedPaths, Optional.empty());
         requireConcrete(operand.type(), u.span(), "unary '" + u.op() + "'");
+        if (operand.type().repeated()) {
+            throw new TplDiagnosticException(u.span(),
+                "Unary '" + u.op() + "' cannot operate on a repeated list");
+        }
         return switch (u.op()) {
             case "!" -> {
                 if (!"bool".equals(operand.type().baseType())) {
@@ -276,13 +269,20 @@ final class TplExprTypeChecker {
 
         return switch (b.op()) {
             case "==", "!=" -> {
+                if (left.type().repeated() != right.type().repeated()) {
+                    throw new TplDiagnosticException(b.span(),
+                        "Cannot compare repeated list with scalar/record value using '" + b.op() + "'");
+                }
                 unifyCompatibleBase(left.type(), right.type(), b.span(), "'" + b.op() + "'");
                 BinaryOperator op = "==".equals(b.op()) ? BinaryOperator.EQ : BinaryOperator.NEQ;
                 yield new TypedExpr(new BinaryOp(op, left.expr(), right.expr()), ResolvedType.required("bool"));
             }
             case "<", "<=", ">", ">=" -> {
+                if (left.type().repeated() || right.type().repeated()) {
+                    throw new TplDiagnosticException(b.span(),
+                        "Ordering operator '" + b.op() + "' requires scalar operands, not repeated lists");
+                }
                 String lt = left.type().baseType();
-                String rt = right.type().baseType();
                 if (!NUMERIC_TYPES.contains(lt) && !"string".equals(lt)) {
                     throw new TplDiagnosticException(b.span(),
                         "Ordering operator '" + b.op() + "' requires numeric or string operands, got '" + lt + "'");
@@ -335,7 +335,6 @@ final class TplExprTypeChecker {
         if (builtinOpt.isPresent()) {
             return checkBuiltinCall(builtinOpt.orElseThrow(), c, env, narrowedPaths);
         }
-        // Check nominal wrapper construction: WrapperType(expr)
         TypeDecl maybeWrap = typesByName.get(resolveAlias(fn));
         if (maybeWrap instanceof WrapDecl wrap) {
             if (c.args().size() != 1) {
@@ -345,10 +344,13 @@ final class TplExprTypeChecker {
             String innerType = resolveAlias(renderTypeRefName(wrap.wrappedType()));
             TypedExpr arg = checkExpr(c.args().get(0), env, narrowedPaths, Optional.of(ResolvedType.required(innerType)));
             requireConcrete(arg.type(), c.args().get(0).span(), wrap.name() + "(...)");
-            unifyCompatibleBase(arg.type(), ResolvedType.required(innerType), c.span(), wrap.name() + "(...)");
+            if (arg.type().repeated()) {
+                throw new TplDiagnosticException(c.args().get(0).span(),
+                    "Wrapper constructor '" + wrap.name() + "(...)' requires a scalar value, not a repeated list");
+            }
+            validateAssignableBase(arg.type(), ResolvedType.required(innerType), c.span(), wrap.name() + "(...)");
             return new TypedExpr(new WrapperConstruct(wrap.name(), arg.expr()), ResolvedType.required(wrap.name()));
         }
-        // Check variant constructor call inside union context: approved(expr)
         if (expected.isPresent() && typesByName.get(expected.orElseThrow().baseType()) instanceof UnionDecl union) {
             UnionVariantDecl variant = findVariant(union, fn);
             if (variant != null) {
@@ -377,6 +379,10 @@ final class TplExprTypeChecker {
         TypedExpr den = checkExpr(div.right(), env, narrowedPaths, Optional.of(ResolvedType.required("decimal")));
         requireConcrete(num.type(), div.left().span(), "round numerator");
         requireConcrete(den.type(), div.right().span(), "round denominator");
+        if (num.type().repeated() || den.type().repeated()) {
+            throw new TplDiagnosticException(c.span(),
+                "round(a / b, ...) requires scalar numeric operands, not repeated lists");
+        }
         if (FLOAT_TYPES.contains(num.type().baseType()) || FLOAT_TYPES.contains(den.type().baseType())) {
             throw new TplDiagnosticException(c.span(),
                 "round(a / b, ...) requires exact decimal or integer operands, not floating-point types");
@@ -386,6 +392,10 @@ final class TplExprTypeChecker {
             throw new TplDiagnosticException(c.span(),
                 "round(a / b, ...) requires decimal or integer operands, got '"
                     + num.type().baseType() + "' and '" + den.type().baseType() + "'");
+        }
+        if (isLiteralZero(div.right())) {
+            throw new TplDiagnosticException(div.right().span(),
+                "Division by literal zero is not permitted in round(a / b, ...)");
         }
         if (!(c.args().get(1) instanceof IntExpr scaleLit) || scaleLit.value() < 0 || scaleLit.value() > 38) {
             throw new TplDiagnosticException(c.args().get(1).span(),
@@ -409,6 +419,23 @@ final class TplExprTypeChecker {
         return new TypedExpr(
             new DecimalDivide(num.expr(), den.expr(), (int) scaleLit.value(), mode),
             ResolvedType.required("decimal"));
+    }
+
+    private static boolean isLiteralZero(ExprAst ast) {
+        if (ast instanceof IntExpr i) {
+            return i.value() == 0L;
+        }
+        if (ast instanceof DecimalExpr d) {
+            try {
+                return new BigDecimal(d.value()).compareTo(BigDecimal.ZERO) == 0;
+            } catch (NumberFormatException ignored) {
+                return false;
+            }
+        }
+        if (ast instanceof UnaryExpr u && "-".equals(u.op())) {
+            return isLiteralZero(u.operand());
+        }
+        return false;
     }
 
     private TypedExpr checkBuiltinCall(
@@ -457,6 +484,10 @@ final class TplExprTypeChecker {
                 ResolvedType haystack = typedArgs.get(0).type();
                 ResolvedType needle = typedArgs.get(1).type();
                 if (haystack.repeated()) {
+                    if (needle.repeated()) {
+                        throw new TplDiagnosticException(c.args().get(1).span(),
+                            "contains(...) needle must be a single element, not a repeated list");
+                    }
                     unifyCompatibleBase(
                         new ResolvedType(haystack.baseType(), false, false, false),
                         needle, c.span(), "contains(...)");
@@ -499,10 +530,23 @@ final class TplExprTypeChecker {
         Set<String> narrowedPaths,
         Optional<ResolvedType> expected
     ) {
+        // Check if RecordExpr's typeName is actually a union variant name inside a union context: manualReview (id = ...)
+        if (r.typeName().isPresent()
+            && expected.isPresent()
+            && typesByName.get(resolveAlias(expected.orElseThrow().baseType())) instanceof UnionDecl union) {
+            UnionVariantDecl variant = findVariant(union, r.typeName().orElseThrow());
+            if (variant != null) {
+                String payloadName = resolveAlias(renderTypeRefName(variant.payloadType()));
+                TypedExpr payloadRec = checkRecordConstruction(payloadName, r.fields(), env, narrowedPaths, r.span());
+                return new TypedExpr(
+                    new UnionConstruct(union.name(), variant.discriminator(), payloadRec.expr()),
+                    ResolvedType.required(union.name()));
+            }
+        }
         String targetName = r.typeName()
             .or(() -> expected.map(ResolvedType::baseType))
             .orElseThrow(() -> new TplDiagnosticException(r.span(),
-                "Cannot infer target record type for '{ ... }'; specify an explicit type name"));
+                "Cannot infer target record type for '(...)'; specify an explicit record type name"));
         return checkRecordConstruction(resolveAlias(targetName), r.fields(), env, narrowedPaths, r.span());
     }
 
@@ -536,8 +580,7 @@ final class TplExprTypeChecker {
                     loweredFields.put(field.name(), new AbsentLit());
                     continue;
                 }
-                if (field.type().repeated()) {
-                    // Repeated field omitted -> omit or leave empty (runtime/Java defaults repeated to empty list)
+                if (field.type().repeated() && effectiveMinItems(field) == 0) {
                     continue;
                 }
                 throw new TplDiagnosticException(span,
@@ -551,6 +594,14 @@ final class TplExprTypeChecker {
             loweredFields.put(field.name(), checked.expr());
         }
         return new TypedExpr(new RecordConstruct(record.name(), loweredFields), ResolvedType.required(record.name()));
+    }
+
+    static int effectiveMinItems(FieldDecl field) {
+        ValueExpr constraint = field.constraints().get("minItems");
+        if (constraint instanceof IntVal iv && iv.value() > 0L) {
+            return (int) Math.min(Integer.MAX_VALUE, iv.value());
+        }
+        return field.type().minItems().orElse(0);
     }
 
     private void validateFieldAssignment(
@@ -588,7 +639,7 @@ final class TplExprTypeChecker {
             throw new TplDiagnosticException(span,
                 "Field '" + recordName + "." + targetField.name() + "' repeated-list mismatch");
         }
-        unifyCompatibleBase(actual, expected, span, "field '" + recordName + "." + targetField.name() + "'");
+        validateAssignableBase(actual, expected, span, "field '" + recordName + "." + targetField.name() + "'");
     }
 
     private TypedExpr checkVariantExpr(
@@ -613,7 +664,11 @@ final class TplExprTypeChecker {
         String payloadType = resolveAlias(renderTypeRefName(variant.payloadType()));
         TypedExpr payload = checkExpr(v.payload(), env, narrowedPaths, Optional.of(ResolvedType.required(payloadType)));
         requireConcrete(payload.type(), v.payload().span(), "union variant '" + v.discriminator() + "'");
-        unifyCompatibleBase(payload.type(), ResolvedType.required(payloadType), v.span(),
+        if (payload.type().repeated()) {
+            throw new TplDiagnosticException(v.payload().span(),
+                "Union variant '" + union.name() + "." + v.discriminator() + "' payload cannot be a repeated list");
+        }
+        validateAssignableBase(payload.type(), ResolvedType.required(payloadType), v.span(),
             "union variant '" + union.name() + "." + v.discriminator() + "'");
         return new TypedExpr(
             new UnionConstruct(union.name(), variant.discriminator(), payload.expr()),
@@ -664,6 +719,10 @@ final class TplExprTypeChecker {
         }
         if (b.isNullLiteral() && !a.isNullLiteral()) {
             return new ResolvedType(a.baseType(), a.repeated(), a.optionalPresence(), true);
+        }
+        if (a.repeated() != b.repeated()) {
+            throw new TplDiagnosticException(span,
+                "Conditional branches cannot mix repeated list and scalar/record types");
         }
         String base = unifyCompatibleBase(a, b, span, "conditional branch");
         return new ResolvedType(base, a.repeated(), a.optionalPresence() || b.optionalPresence(), a.nullable() || b.nullable());
@@ -724,13 +783,29 @@ final class TplExprTypeChecker {
         return "float32";
     }
 
+    /** Directional assignment check: allows exact widening (int32 -> int64, int -> decimal) and rejects narrowing. */
+    private void validateAssignableBase(ResolvedType actual, ResolvedType expected, SourceSpan span, String context) {
+        String a = resolveAlias(actual.baseType());
+        String e = resolveAlias(expected.baseType());
+        if (a.equals(e)) {
+            return;
+        }
+        if ("int32".equals(a) && "int64".equals(e)) {
+            return;
+        }
+        if (INT_TYPES.contains(a) && "decimal".equals(e)) {
+            return;
+        }
+        throw new TplDiagnosticException(span,
+            "Type mismatch in " + context + ": cannot assign '" + a + "' to '" + e + "'");
+    }
+
     private String unifyCompatibleBase(ResolvedType actual, ResolvedType expected, SourceSpan span, String context) {
         String a = resolveAlias(actual.baseType());
         String e = resolveAlias(expected.baseType());
         if (a.equals(e)) {
             return e;
         }
-        // Allow exact integer literal/value widening int32 -> int64 or int -> decimal
         if ("int32".equals(a) && "int64".equals(e)) {
             return "int64";
         }

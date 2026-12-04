@@ -63,7 +63,15 @@ public final class ParallelContractCodec {
         String stepName = requireString(map, "stepName");
         String inputTypeName = requireString(map, "inputTypeName");
         String joinTypeName = requireString(map, "joinTypeName");
-        boolean syntheticJoin = Boolean.TRUE.equals(map.get("syntheticJoin"));
+        boolean syntheticJoin = false;
+        if (map.containsKey("syntheticJoin") && map.get("syntheticJoin") != null) {
+            Object rawSynthetic = map.get("syntheticJoin");
+            if (!(rawSynthetic instanceof Boolean b)) {
+                throw new IllegalArgumentException(
+                    "Parallel fork-join 'syntheticJoin' must be a boolean, got: " + rawSynthetic);
+            }
+            syntheticJoin = b;
+        }
         Object rawArms = map.get("arms");
         if (!(rawArms instanceof List<?> armList) || armList.size() < 2) {
             throw new IllegalArgumentException("Parallel fork-join '" + stepName + "' requires at least 2 arms");
@@ -94,10 +102,16 @@ public final class ParallelContractCodec {
                 steps));
         }
         String computed = fingerprint(stepName, inputTypeName, joinTypeName, syntheticJoin, arms);
-        Object supplied = map.get("canonicalFingerprint");
-        if (supplied instanceof String s && !s.isBlank() && !s.equals(computed)) {
-            throw new IllegalArgumentException(
-                "Parallel fork-join fingerprint mismatch: expected " + computed + " but found " + s);
+        if (map.containsKey("canonicalFingerprint") && map.get("canonicalFingerprint") != null) {
+            Object supplied = map.get("canonicalFingerprint");
+            if (!(supplied instanceof String s) || s.isBlank()) {
+                throw new IllegalArgumentException(
+                    "Parallel fork-join 'canonicalFingerprint' must be a non-blank string");
+            }
+            if (!s.equals(computed)) {
+                throw new IllegalArgumentException(
+                    "Parallel fork-join fingerprint mismatch: expected " + computed + " but found " + s);
+            }
         }
         return new ParallelForkJoinContract(stepName, inputTypeName, joinTypeName, syntheticJoin, arms, computed);
     }

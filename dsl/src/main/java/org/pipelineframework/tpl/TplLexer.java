@@ -16,7 +16,9 @@
 
 package org.pipelineframework.tpl;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -24,7 +26,12 @@ import java.util.Objects;
 import org.pipelineframework.config.source.SourceSpan;
 
 /**
- * Zero-dependency JDK 21 lexer for The Pipeline Language ({@code .tpl}).
+ * Zero-dependency JDK 21 indentation-significant lexer for The Pipeline Language ({@code .tpl}).
+ *
+ * <p>Blocks are delimited by spaces-only indentation ({@link TplToken.Kind#INDENT},
+ * {@link TplToken.Kind#DEDENT}, and {@link TplToken.Kind#NEWLINE}). Newlines and indentation inside
+ * {@code (...)} and {@code [...]} are suppressed so parameter groups, pure expressions, and lists
+ * may wrap freely.
  */
 public final class TplLexer {
 
@@ -37,6 +44,11 @@ public final class TplLexer {
     private int line = 1;
     private int col = 1;
 
+    private final Deque<Integer> indentStack = new ArrayDeque<>();
+    private boolean atLineStart = true;
+    private boolean hasContentOnLine;
+    private int groupingDepth;
+
     private TplLexer(String resource, String source) {
         this.resource = Objects.requireNonNull(resource, "resource must not be null");
         this.source = Objects.requireNonNull(source, "source must not be null");
@@ -46,6 +58,7 @@ public final class TplLexer {
                 "Pipeline TPL source exceeds the " + MAX_CODE_POINTS + " character limit");
         }
         this.length = source.length();
+        this.indentStack.push(0);
     }
 
     /**
@@ -62,13 +75,31 @@ public final class TplLexer {
     private List<TplToken> lex() {
         List<TplToken> tokens = new ArrayList<>();
         while (pos < length) {
-            skipWhitespaceAndComments();
-            if (pos >= length) {
-                break;
+            if (atLineStart && groupingDepth == 0) {
+                if (!handleLineStart(tokens)) {
+                    break;
+                }
+                if (pos >= length) {
+                    break;
+                }
+            } else {
+                skipMidLineWhitespaceAndComments();
+                if (pos >= length) {
+                    break;
+                }
+                if (atLineStart && groupingDepth == 0) {
+                    continue;
+                }
             }
+
             int startLine = line;
             int startCol = col;
             char c = peek();
+
+            if (c == '\r' || c == '\n') {
+                consumeNewline(tokens);
+                continue;
+            }
 
             if (c == '"') {
                 if (peekAt(1) == '"' && peekAt(2) == '"') {
@@ -76,29 +107,57 @@ public final class TplLexer {
                 } else {
                     tokens.add(lexString(startLine, startCol));
                 }
+                hasContentOnLine = true;
                 continue;
             }
             if (isIdentStart(c)) {
                 tokens.add(lexIdent(startLine, startCol));
+                hasContentOnLine = true;
                 continue;
             }
             if (isDigit(c)) {
                 tokens.add(lexNumberOrDuration(startLine, startCol));
+                hasContentOnLine = true;
                 continue;
             }
 
+            hasContentOnLine = true;
             switch (c) {
-                case '{' -> { advance(); tokens.add(tok(TplToken.Kind.LBRACE, "{", startLine, startCol)); }
-                case '}' -> { advance(); tokens.add(tok(TplToken.Kind.RBRACE, "}", startLine, startCol)); }
-                case '(' -> { advance(); tokens.add(tok(TplToken.Kind.LPAREN, "(", startLine, startCol)); }
-                case ')' -> { advance(); tokens.add(tok(TplToken.Kind.RPAREN, ")", startLine, startCol)); }
-                case '[' -> { advance(); tokens.add(tok(TplToken.Kind.LBRACKET, "[", startLine, startCol)); }
-                case ']' -> { advance(); tokens.add(tok(TplToken.Kind.RBRACKET, "]", startLine, startCol)); }
+                case '{', '}' -> throw new TplDiagnosticException(
+                    SourceSpan.point(resource, startLine, startCol),
+                    "Braces '" + c + "' are not used in .tpl; use indentation for blocks and '(key = value)' for parameters");
+                case ';' -> throw new TplDiagnosticException(
+                    SourceSpan.point(resource, startLine, startCol),
+                    "Semicolons are not used in .tpl; write one declaration or step per line");
+                case '(' -> {
+                    advance();
+                    groupingDepth++;
+                    tokens.add(tok(TplToken.Kind.LPAREN, "(", startLine, startCol));
+                }
+                case ')' -> {
+                    advance();
+                    if (groupingDepth > 0) {
+                        groupingDepth--;
+                    }
+                    tokens.add(tok(TplToken.Kind.RPAREN, ")", startLine, startCol));
+                }
+                case '[' -> {
+                    advance();
+                    groupingDepth++;
+                    tokens.add(tok(TplToken.Kind.LBRACKET, "[", startLine, startCol));
+                }
+                case ']' -> {
+                    advance();
+                    if (groupingDepth > 0) {
+                        groupingDepth--;
+                    }
+                    tokens.add(tok(TplToken.Kind.RBRACKET, "]", startLine, startCol));
+                }
                 case '<' -> {
                     advance();
                     if (pos < length && peek() == '=') {
                         advance();
-                        tokens.add(tok(TplToken.Kind.LTE, "<=", startLine, startCol, line, col - 1));
+                        tokens.add(tok(TplToken.Kind.LT_EQ, "<=", startLine, startCol, line, col - 1));
                     } else {
                         tokens.add(tok(TplToken.Kind.LT, "<", startLine, startCol));
                     }
@@ -107,14 +166,13 @@ public final class TplLexer {
                     advance();
                     if (pos < length && peek() == '=') {
                         advance();
-                        tokens.add(tok(TplToken.Kind.GTE, ">=", startLine, startCol, line, col - 1));
+                        tokens.add(tok(TplToken.Kind.GT_EQ, ">=", startLine, startCol, line, col - 1));
                     } else {
                         tokens.add(tok(TplToken.Kind.GT, ">", startLine, startCol));
                     }
                 }
                 case ',' -> { advance(); tokens.add(tok(TplToken.Kind.COMMA, ",", startLine, startCol)); }
                 case ':' -> { advance(); tokens.add(tok(TplToken.Kind.COLON, ":", startLine, startCol)); }
-                case ';' -> { advance(); tokens.add(tok(TplToken.Kind.SEMICOLON, ";", startLine, startCol)); }
                 case '?' -> {
                     advance();
                     if (pos < length && peek() == '?') {
@@ -132,7 +190,7 @@ public final class TplLexer {
                     advance();
                     if (pos < length && peek() == '=') {
                         advance();
-                        tokens.add(tok(TplToken.Kind.BANGEQ, "!=", startLine, startCol, line, col - 1));
+                        tokens.add(tok(TplToken.Kind.BANG_EQ, "!=", startLine, startCol, line, col - 1));
                     } else {
                         tokens.add(tok(TplToken.Kind.BANG, "!", startLine, startCol));
                     }
@@ -141,7 +199,7 @@ public final class TplLexer {
                     advance();
                     if (pos < length && peek() == '&') {
                         advance();
-                        tokens.add(tok(TplToken.Kind.ANDAND, "&&", startLine, startCol, line, col - 1));
+                        tokens.add(tok(TplToken.Kind.AMP_AMP, "&&", startLine, startCol, line, col - 1));
                     } else {
                         throw new TplDiagnosticException(
                             SourceSpan.point(resource, startLine, startCol),
@@ -160,11 +218,13 @@ public final class TplLexer {
                 case '=' -> {
                     advance();
                     if (pos < length && peek() == '>') {
+                        throw new TplDiagnosticException(
+                            new SourceSpan(resource, startLine, startCol, startLine, startCol + 1),
+                            "'=>' is not used in .tpl; use ':' for match arms, parallel branches, and inline expressions");
+                    }
+                    if (pos < length && peek() == '=') {
                         advance();
-                        tokens.add(tok(TplToken.Kind.FAT_ARROW, "=>", startLine, startCol, line, col - 1));
-                    } else if (pos < length && peek() == '=') {
-                        advance();
-                        tokens.add(tok(TplToken.Kind.EQEQ, "==", startLine, startCol, line, col - 1));
+                        tokens.add(tok(TplToken.Kind.EQ_EQ, "==", startLine, startCol, line, col - 1));
                     } else {
                         tokens.add(tok(TplToken.Kind.EQUALS, "=", startLine, startCol));
                     }
@@ -172,22 +232,25 @@ public final class TplLexer {
                 case '-' -> {
                     advance();
                     if (pos < length && peek() == '>') {
-                        advance();
-                        tokens.add(tok(TplToken.Kind.ARROW, "->", startLine, startCol, line, col - 1));
-                    } else {
-                        tokens.add(tok(TplToken.Kind.MINUS, "-", startLine, startCol));
+                        throw new TplDiagnosticException(
+                            new SourceSpan(resource, startLine, startCol, startLine, startCol + 1),
+                            "'->' is not used in .tpl; declare output with 'pipeline of <OutputType>: <name>'");
                     }
+                    tokens.add(tok(TplToken.Kind.MINUS, "-", startLine, startCol));
                 }
                 case '|' -> {
                     advance();
-                    if (pos < length && peek() == '>') {
+                    if (pos < length && peek() == '|') {
                         advance();
-                        tokens.add(tok(TplToken.Kind.PIPE_GT, "|>", startLine, startCol, line, col - 1));
-                    } else if (pos < length && peek() == '|') {
-                        advance();
-                        tokens.add(tok(TplToken.Kind.OROR, "||", startLine, startCol, line, col - 1));
+                        tokens.add(tok(TplToken.Kind.PIPE_PIPE, "||", startLine, startCol, line, col - 1));
+                    } else if (pos < length && peek() == '>') {
+                        throw new TplDiagnosticException(
+                            new SourceSpan(resource, startLine, startCol, startLine, startCol + 1),
+                            "'|>' is not used in .tpl; use 'via <Projector>' or 'using <Expr>'");
                     } else {
-                        tokens.add(tok(TplToken.Kind.PIPE, "|", startLine, startCol));
+                        throw new TplDiagnosticException(
+                            SourceSpan.point(resource, startLine, startCol),
+                            "'|' is not used in .tpl; declare union variants as indented 'name: Type' lines (or use '||' for logical OR)");
                     }
                 }
                 default -> throw new TplDiagnosticException(
@@ -195,52 +258,190 @@ public final class TplLexer {
                     "Unexpected character '" + c + "'");
             }
         }
+
+        if (hasContentOnLine && groupingDepth == 0) {
+            tokens.add(new TplToken(TplToken.Kind.NEWLINE, "\n", SourceSpan.point(resource, line, col)));
+        }
+        while (indentStack.size() > 1) {
+            indentStack.pop();
+            tokens.add(new TplToken(TplToken.Kind.DEDENT, "", SourceSpan.point(resource, line, col)));
+        }
         tokens.add(new TplToken(TplToken.Kind.EOF, "", SourceSpan.point(resource, line, col)));
         return List.copyOf(tokens);
     }
 
-    private void skipWhitespaceAndComments() {
+    private boolean handleLineStart(List<TplToken> tokens) {
         while (pos < length) {
+            int indent = 0;
+            while (pos < length) {
+                char c = peek();
+                if (c == ' ') {
+                    indent++;
+                    advance();
+                } else if (c == '\t') {
+                    throw new TplDiagnosticException(
+                        SourceSpan.point(resource, line, col),
+                        "Tabs are not allowed for indentation in .tpl; use spaces");
+                } else {
+                    break;
+                }
+            }
+            if (pos >= length) {
+                return false;
+            }
             char c = peek();
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                advance();
+            if (c == '\r' || c == '\n') {
+                consumeBlankNewline();
                 continue;
             }
             if (c == '/' && peekAt(1) == '/') {
-                advance();
-                advance();
-                while (pos < length && peek() != '\n') {
-                    advance();
+                skipLineComment();
+                if (pos < length && (peek() == '\r' || peek() == '\n')) {
+                    consumeBlankNewline();
                 }
                 continue;
             }
             if (c == '/' && peekAt(1) == '*') {
-                int commentLine = line;
-                int commentCol = col;
-                advance();
-                advance();
-                int depth = 1;
-                while (pos < length && depth > 0) {
-                    if (peek() == '/' && peekAt(1) == '*') {
-                        advance();
-                        advance();
-                        depth++;
-                    } else if (peek() == '*' && peekAt(1) == '/') {
-                        advance();
-                        advance();
-                        depth--;
-                    } else {
-                        advance();
-                    }
+                int beforeLine = line;
+                skipBlockComment();
+                while (pos < length && peek() == ' ') {
+                    advance();
                 }
-                if (depth > 0) {
+                if (pos < length && (peek() == '\r' || peek() == '\n')) {
+                    consumeBlankNewline();
+                    continue;
+                }
+                if (pos < length && peek() == '/' && peekAt(1) == '/') {
+                    skipLineComment();
+                    if (pos < length && (peek() == '\r' || peek() == '\n')) {
+                        consumeBlankNewline();
+                    }
+                    continue;
+                }
+                if (line != beforeLine) {
+                    indent = col - 1;
+                }
+                if (pos >= length) {
+                    return false;
+                }
+            }
+
+            int currentIndent = indentStack.peek();
+            SourceSpan span = SourceSpan.point(resource, line, col);
+            if (indent > currentIndent) {
+                indentStack.push(indent);
+                tokens.add(new TplToken(TplToken.Kind.INDENT, "", span));
+            } else if (indent < currentIndent) {
+                while (indentStack.size() > 1 && indentStack.peek() > indent) {
+                    indentStack.pop();
+                    tokens.add(new TplToken(TplToken.Kind.DEDENT, "", span));
+                }
+                if (indentStack.peek() != indent) {
                     throw new TplDiagnosticException(
-                        SourceSpan.point(resource, commentLine, commentCol),
-                        "Unterminated block comment");
+                        span,
+                        "Inconsistent indentation: found " + indent + " spaces, expected " + indentStack.peek());
+                }
+            }
+            atLineStart = false;
+            hasContentOnLine = false;
+            return true;
+        }
+        return false;
+    }
+
+    private void skipMidLineWhitespaceAndComments() {
+        while (pos < length) {
+            char c = peek();
+            if (c == ' ') {
+                advance();
+                continue;
+            }
+            if (c == '\t') {
+                if (col == 1) {
+                    throw new TplDiagnosticException(
+                        SourceSpan.point(resource, line, col),
+                        "Tabs are not allowed for indentation in .tpl; use spaces");
+                }
+                advance();
+                continue;
+            }
+            if (groupingDepth > 0 && (c == '\r' || c == '\n')) {
+                consumeBlankNewline();
+                while (pos < length && peek() == ' ') {
+                    advance();
+                }
+                if (pos < length && peek() == '\t') {
+                    throw new TplDiagnosticException(
+                        SourceSpan.point(resource, line, col),
+                        "Tabs are not allowed for indentation in .tpl; use spaces");
                 }
                 continue;
             }
+            if (c == '/' && peekAt(1) == '/') {
+                skipLineComment();
+                continue;
+            }
+            if (c == '/' && peekAt(1) == '*') {
+                skipBlockComment();
+                continue;
+            }
             break;
+        }
+    }
+
+    private void consumeNewline(List<TplToken> tokens) {
+        int nlLine = line;
+        int nlCol = col;
+        consumeBlankNewline();
+        if (groupingDepth == 0) {
+            if (hasContentOnLine) {
+                tokens.add(new TplToken(TplToken.Kind.NEWLINE, "\n", SourceSpan.point(resource, nlLine, nlCol)));
+            }
+            atLineStart = true;
+            hasContentOnLine = false;
+        }
+    }
+
+    private void consumeBlankNewline() {
+        if (pos < length && peek() == '\r') {
+            advance();
+        }
+        if (pos < length && peek() == '\n') {
+            advance();
+        }
+    }
+
+    private void skipLineComment() {
+        advance();
+        advance();
+        while (pos < length && peek() != '\n' && peek() != '\r') {
+            advance();
+        }
+    }
+
+    private void skipBlockComment() {
+        int commentLine = line;
+        int commentCol = col;
+        advance();
+        advance();
+        int depth = 1;
+        while (pos < length && depth > 0) {
+            if (peek() == '/' && peekAt(1) == '*') {
+                advance();
+                advance();
+                depth++;
+            } else if (peek() == '*' && peekAt(1) == '/') {
+                advance();
+                advance();
+                depth--;
+            } else {
+                advance();
+            }
+        }
+        if (depth > 0) {
+            throw new TplDiagnosticException(
+                SourceSpan.point(resource, commentLine, commentCol),
+                "Unterminated block comment");
         }
     }
 
@@ -372,7 +573,7 @@ public final class TplLexer {
     }
 
     private TplToken lexString(int startLine, int startCol) {
-        advance(); // opening "
+        advance();
         StringBuilder sb = new StringBuilder();
         while (pos < length) {
             char c = peek();
@@ -436,7 +637,6 @@ public final class TplLexer {
         advance();
         advance();
         advance();
-        // Skip optional horizontal whitespace and single newline immediately after opening """
         while (pos < length && (peek() == ' ' || peek() == '\t')) {
             advance();
         }

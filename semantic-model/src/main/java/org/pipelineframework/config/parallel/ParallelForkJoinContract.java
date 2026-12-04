@@ -76,8 +76,13 @@ public record ParallelForkJoinContract(
         boolean syntheticJoin,
         List<ParallelArmContract> arms
     ) {
-        String fp = ParallelContractCodec.fingerprint(stepName, inputTypeName, joinTypeName, syntheticJoin, arms);
-        return new ParallelForkJoinContract(stepName, inputTypeName, joinTypeName, syntheticJoin, arms, fp);
+        String normalizedStep = requireNonBlank(stepName, "stepName");
+        String normalizedInput = requireNonBlank(inputTypeName, "inputTypeName");
+        String normalizedJoin = requireNonBlank(joinTypeName, "joinTypeName");
+        String fp = ParallelContractCodec.fingerprint(
+            normalizedStep, normalizedInput, normalizedJoin, syntheticJoin, arms);
+        return new ParallelForkJoinContract(
+            normalizedStep, normalizedInput, normalizedJoin, syntheticJoin, arms, fp);
     }
 
     private static String requireNonBlank(String value, String label) {
