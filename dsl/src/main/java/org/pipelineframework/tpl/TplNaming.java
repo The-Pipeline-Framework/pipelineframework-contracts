@@ -220,11 +220,16 @@ public final class TplNaming {
             }
         }
         String token = sb.toString();
-        if (token.endsWith("service") && token.length() > "service".length()) {
-            token = token.substring(0, token.length() - "service".length());
-        }
-        if (token.endsWith("reactive") && token.length() > "reactive".length()) {
-            token = token.substring(0, token.length() - "reactive".length());
+        boolean changed = true;
+        while (changed) {
+            changed = false;
+            if (token.endsWith("service") && token.length() > "service".length()) {
+                token = token.substring(0, token.length() - "service".length());
+                changed = true;
+            } else if (token.endsWith("reactive") && token.length() > "reactive".length()) {
+                token = token.substring(0, token.length() - "reactive".length());
+                changed = true;
+            }
         }
         return token;
     }

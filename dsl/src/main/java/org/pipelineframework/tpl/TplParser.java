@@ -191,6 +191,10 @@ public final class TplParser {
     private ImportDecl parseModuleImport(SourceSpan importSpan) {
         if (at(Kind.STRING)) {
             TplToken pathTok = advance();
+            if (!pathTok.text().endsWith(".tpl")) {
+                throw new TplDiagnosticException(importSpan.through(pathTok.span()),
+                    "Imported TPL module path must end with '.tpl', got '" + pathTok.text() + "'");
+            }
             expectLineEnd();
             return new ImportDecl(pathTok.text(), importSpan.through(pathTok.span()));
         }
@@ -341,12 +345,22 @@ public final class TplParser {
                 MapVal params = parseParamMap();
                 for (var e : params.entries().entrySet()) {
                     String k = e.getKey();
+                    if ("kind".equals(k)) {
+                        throw new TplDiagnosticException(e.getValue().span(),
+                            "Block capability binding parameter cannot overwrite structural field 'kind'");
+                    }
+                    String targetKey;
                     if ("id".equals(k)) {
-                        entries.put("commandIdGenerator", e.getValue());
+                        targetKey = "commandIdGenerator";
                     } else if ("duplicates".equals(k)) {
-                        entries.put("duplicatePolicy", e.getValue());
+                        targetKey = "duplicatePolicy";
                     } else {
-                        entries.put(k, e.getValue());
+                        targetKey = k;
+                    }
+                    if (entries.putIfAbsent(targetKey, e.getValue()) != null) {
+                        throw new TplDiagnosticException(e.getValue().span(),
+                            "Duplicate or conflicting block capability binding parameter '" + k
+                                + "' (maps to '" + targetKey + "')");
                     }
                 }
                 end = params.span();
@@ -709,10 +723,10 @@ public final class TplParser {
 
     private PipelineBoundary parseInputBoundaryLine() {
         TplToken kw = expectWord("from");
-        if (current().isWord("checkpoint")) {
+        if (isStandaloneWord("checkpoint")) {
             throw error(current(), "'checkpoint' is an output boundary; use 'from subscription ...' for input");
         }
-        if (current().isWord("subscription")) {
+        if (isStandaloneWord("subscription")) {
             advance();
             String pub = at(Kind.STRING) ? advance().text() : parseKebabIdent();
             Optional<String> mapper = Optional.empty();
@@ -730,7 +744,7 @@ public final class TplParser {
                     end = previous().span();
                 } else if (at(Kind.LPAREN)) {
                     MapVal params = parseParamMap();
-                    options.putAll(params.entries());
+                    mergeBoundaryParams(options, params, "'from subscription' boundary");
                     end = params.span();
                 } else {
                     throw error(current(), "Unexpected token '" + current().text() + "' in 'from subscription' boundary");
@@ -755,7 +769,7 @@ public final class TplParser {
                 end = previous().span();
             } else if (at(Kind.LPAREN)) {
                 MapVal params = parseParamMap();
-                options.putAll(params.entries());
+                mergeBoundaryParams(options, params, "'from' boundary");
                 end = params.span();
             } else {
                 throw error(current(), "Unexpected token '" + current().text() + "' in 'from' boundary");
@@ -767,10 +781,10 @@ public final class TplParser {
 
     private PipelineBoundary parseOutputBoundaryLine() {
         TplToken kw = expectWord("to");
-        if (current().isWord("subscription")) {
+        if (isStandaloneWord("subscription")) {
             throw error(current(), "'subscription' is an input boundary; use 'to checkpoint ...' for output");
         }
-        if (current().isWord("checkpoint")) {
+        if (isStandaloneWord("checkpoint")) {
             advance();
             String pub = at(Kind.STRING) ? advance().text() : parseKebabIdent();
             Optional<String> mapper = Optional.empty();
@@ -788,7 +802,7 @@ public final class TplParser {
                     end = previous().span();
                 } else if (at(Kind.LPAREN)) {
                     MapVal params = parseParamMap();
-                    options.putAll(params.entries());
+                    mergeBoundaryParams(options, params, "'to checkpoint' boundary");
                     end = params.span();
                 } else {
                     throw error(current(), "Unexpected token '" + current().text() + "' in 'to checkpoint' boundary");
@@ -813,7 +827,7 @@ public final class TplParser {
                 end = previous().span();
             } else if (at(Kind.LPAREN)) {
                 MapVal params = parseParamMap();
-                options.putAll(params.entries());
+                mergeBoundaryParams(options, params, "'to' boundary");
                 end = params.span();
             } else {
                 throw error(current(), "Unexpected token '" + current().text() + "' in 'to' boundary");
@@ -821,6 +835,23 @@ public final class TplParser {
         }
         expectLineEnd();
         return new PipelineBoundary("object", target, mapper, javaType, options, kw.span().through(end));
+    }
+
+    private boolean isStandaloneWord(String word) {
+        if (!current().isWord(word)) {
+            return false;
+        }
+        TplToken next = peekAt(1);
+        return !(next.kind() == Kind.MINUS && next.immediatelyFollows(current()));
+    }
+
+    private static void mergeBoundaryParams(Map<String, ValueExpr> options, MapVal params, String label) {
+        for (var e : params.entries().entrySet()) {
+            if (options.putIfAbsent(e.getKey(), e.getValue()) != null) {
+                throw new TplDiagnosticException(e.getValue().span(),
+                    "Duplicate option '" + e.getKey() + "' in " + label);
+            }
+        }
     }
 
     private Stage parseStage() {
@@ -946,6 +977,9 @@ public final class TplParser {
                 }
                 TplToken modTok = current();
                 if (modTok.isWord("await")) {
+                    if (modifiers.stream().anyMatch(m -> m instanceof AwaitModifier)) {
+                        throw error(modTok, "Duplicate 'await' modifier on step '" + verbTok.text() + "'");
+                    }
                     AwaitModifier aw = parseAwaitModifier();
                     modifiers.add(aw);
                     end = aw.span();

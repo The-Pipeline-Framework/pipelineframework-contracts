@@ -252,43 +252,33 @@ public final class TplLexer {
                 continue;
             }
             if (c == '/' && peekAt(1) == '*') {
-                int beforeLine = line;
-                skipBlockComment();
-                if (line != beforeLine) {
-                    // Block comment crossed a line boundary; skip any trailing spaces/newline if comment-only
+                boolean crossedLine = false;
+                while (pos < length && peek() == '/' && peekAt(1) == '*') {
+                    int beforeLine = line;
+                    skipBlockComment();
+                    if (line != beforeLine) {
+                        crossedLine = true;
+                    }
                     while (pos < length && peek() == ' ') {
                         advance();
-                    }
-                    if (pos < length && (peek() == '\r' || peek() == '\n')) {
-                        consumeBlankNewline();
-                        continue;
-                    }
-                    if (pos < length && peek() == '/' && peekAt(1) == '/') {
-                        skipLineComment();
-                        if (pos < length && (peek() == '\r' || peek() == '\n')) {
-                            consumeBlankNewline();
-                        }
-                        continue;
-                    }
-                    indent = col - 1;
-                } else {
-                    while (pos < length && peek() == ' ') {
-                        advance();
-                    }
-                    if (pos < length && (peek() == '\r' || peek() == '\n')) {
-                        consumeBlankNewline();
-                        continue;
-                    }
-                    if (pos < length && peek() == '/' && peekAt(1) == '/') {
-                        skipLineComment();
-                        if (pos < length && (peek() == '\r' || peek() == '\n')) {
-                            consumeBlankNewline();
-                        }
-                        continue;
                     }
                 }
                 if (pos >= length) {
                     return false;
+                }
+                if (peek() == '\r' || peek() == '\n') {
+                    consumeBlankNewline();
+                    continue;
+                }
+                if (peek() == '/' && peekAt(1) == '/') {
+                    skipLineComment();
+                    if (pos < length && (peek() == '\r' || peek() == '\n')) {
+                        consumeBlankNewline();
+                    }
+                    continue;
+                }
+                if (crossedLine) {
+                    indent = col - 1;
                 }
             }
 
@@ -485,7 +475,14 @@ public final class TplLexer {
                     case "h" -> hours = Math.addExact(hours, value);
                     case "m" -> minutes = Math.addExact(minutes, value);
                     case "s" -> seconds = Math.addExact(seconds, value);
-                    case "ms" -> millis = Math.addExact(millis, value);
+                    case "ms" -> {
+                        seconds = Math.addExact(seconds, value / 1000L);
+                        millis += value % 1000L;
+                        if (millis >= 1000L) {
+                            seconds = Math.addExact(seconds, millis / 1000L);
+                            millis %= 1000L;
+                        }
+                    }
                     default -> throw new TplDiagnosticException(
                         span,
                         "Unsupported duration unit '" + unit + "' in '" + raw + "' (expected d, h, m, s, or ms)");
@@ -652,6 +649,13 @@ public final class TplLexer {
         if (c == '\n') {
             line++;
             col = 1;
+        } else if (c == '\r') {
+            if (pos >= length || source.charAt(pos) != '\n') {
+                line++;
+                col = 1;
+            } else {
+                col++;
+            }
         } else {
             col++;
         }
