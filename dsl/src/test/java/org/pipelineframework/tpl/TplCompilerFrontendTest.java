@@ -41,7 +41,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class TplCompilerFrontendTest {
 
     @Test
-    void derivesCanonicalStepNamesUsingProcessPrefixAndServiceSuffixRules() {
+    void derivesCanonicalStepNamesAndConventionalServiceClasses() {
         assertEquals("Validate Order Request",
             TplNaming.deriveStepName("org.example.ProcessValidateOrderRequestService"));
         assertEquals("Create Pending Approval",
@@ -54,6 +54,93 @@ class TplCompilerFrontendTest {
             TplNaming.normalizeStepToken("Process Validate Order Request"));
         assertEquals("validateorderrequest",
             TplNaming.normalizeStepToken("ValidateOrderRequestService"));
+
+        // Verb + Noun convention: Process<Verb><Type>Service
+        assertEquals("ProcessValidateOrderService",
+            TplNaming.conventionalServiceClassName("validate", "Order"));
+        assertEquals("ProcessFinalizeRestaurantDecisionService",
+            TplNaming.conventionalServiceClassName("finalize", "RestaurantDecision"));
+        assertEquals("ProcessApprovedPaymentStatusService",
+            TplNaming.conventionalServiceClassName("process", "ApprovedPaymentStatus"));
+        assertEquals("Validate Order",
+            TplNaming.deriveVerbTypeStepName("validate", "Order"));
+        assertEquals("Approved Payment Status",
+            TplNaming.deriveVerbTypeStepName("process", "ApprovedPaymentStatus"));
+        assertEquals("Finalize Restaurant Decision",
+            TplNaming.deriveVerbTypeStepName("finalize", "RestaurantDecision"));
+    }
+
+    @Test
+    void simpleAustereSequenceWithConventionalServicesAndPluginsCompilesCleanly(@TempDir Path tempDir) throws Exception {
+        String tpl = """
+            module com.acme.orders
+            app "Price Order" via rest on compute
+
+            plugin persist = org.pipelineframework.plugin.persistence.PersistenceService
+            plugin cache   = org.pipelineframework.plugin.cache.CacheService
+
+            java com.acme.orders.domain
+              record RawOrder
+                id:     uuid
+                amount: decimal
+              record ValidatedOrder
+                id:     uuid
+                amount: decimal
+              record PricedOrder
+                id:    uuid
+                total: decimal
+              record OrderReceipt
+                id:     uuid
+                status: string
+
+            pipeline of OrderReceipt: priceOrder and persist
+              validate RawOrder and persist
+              price ValidatedOrder and cache and persist
+              publish PricedOrder
+            """;
+
+        Path tplFile = tempDir.resolve("pipeline.tpl");
+        Files.writeString(tplFile, tpl);
+
+        TplCompilationResult compiled = TplCompilerFrontend.compile(tplFile);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> loweredSteps = (List<Map<String, Object>>) compiled.document().get("steps");
+        PipelineTemplateConfig template = new PipelineTemplateConfigLoader().load(tplFile);
+        PipelineYamlConfig yamlCfg = new PipelineYamlConfigLoader().load(tplFile);
+
+        assertEquals(PipelineTemplateDialect.V3, template.dialect());
+        assertEquals("Price Order", template.appName());
+        assertEquals("RawOrder", template.inputContract());
+        assertEquals("OrderReceipt", template.outputContract());
+        assertEquals(3, template.steps().size());
+
+        assertEquals("Validate Raw Order", template.steps().get(0).name());
+        assertEquals("com.acme.orders.ProcessValidateRawOrderService", loweredSteps.get(0).get("service"));
+        assertEquals("RawOrder", template.steps().get(0).inputTypeName());
+        assertEquals("ValidatedOrder", template.steps().get(0).outputTypeName());
+
+        assertEquals("Price Validated Order", template.steps().get(1).name());
+        assertEquals("com.acme.orders.ProcessPriceValidatedOrderService", loweredSteps.get(1).get("service"));
+        assertEquals("ValidatedOrder", template.steps().get(1).inputTypeName());
+        assertEquals("PricedOrder", template.steps().get(1).outputTypeName());
+
+        assertEquals("Publish Priced Order", template.steps().get(2).name());
+        assertEquals("com.acme.orders.ProcessPublishPricedOrderService", loweredSteps.get(2).get("service"));
+        assertEquals("PricedOrder", template.steps().get(2).inputTypeName());
+        assertEquals("OrderReceipt", template.steps().get(2).outputTypeName());
+
+        // Ingress persist (BEFORE_STEP on step 1) + step persist (AFTER_STEP) + step cache (AFTER_STEP)
+        var persistAfter = yamlCfg.aspects().stream().filter(a -> "persist".equals(a.name())).findFirst().orElseThrow();
+        assertEquals("AFTER_STEP", persistAfter.position());
+        assertEquals(List.of("Validate Raw Order", "Price Validated Order"), persistAfter.targetSteps());
+
+        var persistIngress = yamlCfg.aspects().stream().filter(a -> "persist-ingress".equals(a.name())).findFirst().orElseThrow();
+        assertEquals("BEFORE_STEP", persistIngress.position());
+        assertEquals(List.of("Validate Raw Order"), persistIngress.targetSteps());
+
+        var cacheAfter = yamlCfg.aspects().stream().filter(a -> "cache".equals(a.name())).findFirst().orElseThrow();
+        assertEquals("AFTER_STEP", cacheAfter.position());
+        assertEquals(List.of("Price Validated Order"), cacheAfter.targetSteps());
     }
 
     @Test
@@ -149,28 +236,41 @@ class TplCompilerFrontendTest {
             import java org.pipelineframework.restaurantapproval.create_pending_approval.service.ProcessCreatePendingApprovalService
             import java org.pipelineframework.restaurantapproval.finalize_restaurant_decision.service.ProcessFinalizeRestaurantDecisionService
 
-            java org.pipelineframework.restaurantapproval.common.domain {
-              record PlaceRestaurantOrderRequest(requestId: uuid, customerName: string, totalAmount: decimal)
-              record ValidatedRestaurantOrderRequest(requestId: uuid, validatedAt: timestamp)
-              record PendingRestaurantApproval(orderId: uuid, createdAt: timestamp)
-              record RestaurantOrderAccepted(orderId: uuid, note: string)
-              record RestaurantOrderDeclined(orderId: uuid, declineReason: string)
-              record TerminalOrderState(orderId: uuid, outcome: string)
-              union RestaurantDecision = accepted(RestaurantOrderAccepted) | declined(RestaurantOrderDeclined)
-            }
+            java org.pipelineframework.restaurantapproval.common.domain
+              record PlaceRestaurantOrderRequest
+                requestId:    uuid
+                customerName: string
+                totalAmount:  decimal
+              record ValidatedRestaurantOrderRequest
+                requestId:   uuid
+                validatedAt: timestamp
+              record PendingRestaurantApproval
+                orderId:   uuid
+                createdAt: timestamp
+              record RestaurantOrderAccepted
+                orderId: uuid
+                note:    string
+              record RestaurantOrderDeclined
+                orderId:       uuid
+                declineReason: string
+              record TerminalOrderState
+                orderId: uuid
+                outcome: string
+              union RestaurantDecision
+                accepted: RestaurantOrderAccepted
+                declined: RestaurantOrderDeclined
 
-            pipeline main: PlaceRestaurantOrderRequest -> TerminalOrderState {
-              .map(ProcessValidateOrderRequestService) -> ValidatedRestaurantOrderRequest
-              .map(ProcessCreatePendingApprovalService) -> RestaurantDecision
-                .await(
-                  immediate = PendingRestaurantApproval,
-                  timeout = 30m,
+            pipeline of TerminalOrderState: restaurantApproval
+              validate PlaceRestaurantOrderRequest using ProcessValidateOrderRequestService
+              createPendingApproval ValidatedRestaurantOrderRequest using ProcessCreatePendingApprovalService
+                await PendingRestaurantApproval (
+                  timeout     = 30m,
                   idempotency = [orderId],
                   correlation = interactionId,
-                  transport = interactionApi
+                  transport   = interactionApi
                 )
-              .map(ProcessFinalizeRestaurantDecisionService).terminal
-            }
+              finalize RestaurantDecision
+                terminal
             """;
 
         Path yamlFile = tempDir.resolve("yaml/pipeline.yaml");
@@ -208,59 +308,92 @@ class TplCompilerFrontendTest {
     }
 
     @Test
-    void allSetNestedBranchingAspectAndTailRecursionLowersToExactV3Topology(@TempDir Path tempDir) throws Exception {
+    void allSetNestedBranchingPluginAndTailRecursionLowersToExactV3Topology(@TempDir Path tempDir) throws Exception {
         String typesTpl = """
-            java org.productset.app {
-              record ApplicationInput(kind: string, rawLines: string)
-              record ActionsFixtureInput(fixtureKey: string)
-              record FeatureAssemblyStart(planDigest: string, observationId: string)
-              record FeatureAssemblyReady(state: string)
-              record FeatureAssemblyReport(planDigest: string, passed: list<string>[0..200], issue: string)
-              record FeatureAssemblyReceiptWrite(tenant: string, planDigest: string, nodeId: string)
-              record ActionsEvidenceReport(verdict: string)
-              record MergeHandoffInput(scenario: string)
-              record MergeHandoffReport(signal: string)
-              record ApplicationResult(completion: ApplicationCompletion)
+            java org.productset.app
+              record ApplicationInput
+                kind:     string
+                rawLines: string
+              record ActionsFixtureInput
+                fixtureKey: string
+              record FeatureAssemblyStart
+                planDigest:    string
+                observationId: string
+              record FeatureAssemblyReady
+                state: string
+              record FeatureAssemblyReport
+                planDigest: string
+                passed:     list<string>[0..200]
+                issue:      string
+              record FeatureAssemblyReceiptWrite
+                tenant:     string
+                planDigest: string
+                nodeId:     string
+              record ActionsEvidenceReport
+                verdict: string
+              record MergeHandoffInput
+                scenario: string
+              record MergeHandoffReport
+                signal: string
+              record ApplicationResult
+                completion: ApplicationCompletion
 
-              union ApplicationChoice =
-                | executeActionsFixture(ActionsFixtureInput)
-                | featureAssembly(FeatureAssemblyStart)
-                | mergeHandoff(MergeHandoffInput)
+              union ApplicationChoice
+                executeActionsFixture: ActionsFixtureInput
+                featureAssembly:       FeatureAssemblyStart
+                mergeHandoff:          MergeHandoffInput
 
-              union FeatureAssemblyProgress =
-                | ready(FeatureAssemblyReady)
-                | done(FeatureAssemblyReport)
+              union FeatureAssemblyProgress
+                ready: FeatureAssemblyReady
+                done:  FeatureAssemblyReport
 
-              union FeatureAssemblyReceiptDecision =
-                | receipt(FeatureAssemblyReceiptWrite)
-                | assemblyDone(FeatureAssemblyReport)
-                | fixtureDone(ActionsEvidenceReport)
+              union FeatureAssemblyReceiptDecision
+                receipt:      FeatureAssemblyReceiptWrite
+                assemblyDone: FeatureAssemblyReport
+                fixtureDone:  ActionsEvidenceReport
 
-              union FeatureAssemblyContinuation =
-                | again(ApplicationInput)
-                | done(FeatureAssemblyReport)
+              union FeatureAssemblyContinuation
+                again: ApplicationInput
+                done:  FeatureAssemblyReport
 
-              union ApplicationCompletion =
-                | actionsEvidenceChecked(ActionsEvidenceReport)
-                | featureAssemblyChecked(FeatureAssemblyReport)
-                | mergeHandoffEvaluated(MergeHandoffReport)
-            }
+              union ApplicationCompletion
+                actionsEvidenceChecked: ActionsEvidenceReport
+                featureAssemblyChecked: FeatureAssemblyReport
+                mergeHandoffEvaluated:  MergeHandoffReport
 
-            java org.productset.app.domain {
-              record ReceiptCommitted(tenant: string, planDigest: string, nodeId: string)
-                @mapping(persistence, org.productset.app.ReceiptEntity, via = org.productset.app.ReceiptEntityMapper)
-            }
+            java org.productset.app.domain
+              record ReceiptCommitted
+                tenant:     string
+                planDigest: string
+                nodeId:     string
+                mapping persistence to org.productset.app.ReceiptEntity via org.productset.app.ReceiptEntityMapper
 
-            java org.productset.actions {
-              record ActionsDispatchRequest(workspaceId: string, requiredSuiteIds: list<string>[1..8])
-              record ActionsAcknowledgement(runId: int64, runAttempt: int32)
-              record WorkflowRunObservation(publicInteractionId: string, runId: int64)
-              record ActionsRunReport(workspaceId: string, runId: int64)
-              record ResultEvidenceObservation(run: ActionsRunReport, availability: string)
-              record ReceiptRead(tenant: string, planDigest: string, readId: string)
-              record ReceiptRow(nodeId: string, receipt: string) from ReceiptRows.ReceiptRow
-              record ReceiptRows(request: ReceiptRead, rows: list<ReceiptRow>[0..200])
-            }
+            java org.productset.actions
+              record ActionsDispatchRequest
+                workspaceId:      string
+                requiredSuiteIds: list<string>[1..8]
+              record ActionsAcknowledgement
+                runId:      int64
+                runAttempt: int32
+              record WorkflowRunObservation
+                publicInteractionId: string
+                runId:               int64
+              record ActionsRunReport
+                workspaceId: string
+                runId:       int64
+              record ResultEvidenceObservation
+                run:          ActionsRunReport
+                availability: string
+              record ReceiptRead
+                tenant:     string
+                planDigest: string
+                readId:     string
+              record ReceiptRow from ReceiptRows.ReceiptRow
+                nodeId:  string
+                receipt: string
+              record ReceiptRows
+                request: ReceiptRead
+                rows:    list<ReceiptRow>[0..200]
             """;
 
         String mainTpl = """
@@ -270,76 +403,82 @@ class TplCompilerFrontendTest {
             import ./types/allset-types.tpl
             import java org.productset.app.*
 
-            connector actions = github.actions@1
+            connector actions  = github.actions@1
             connector receipts = pvs.receipts@1
 
-            aspect persistence = org.pipelineframework.plugin.persistence.PersistenceService
+            plugin persist = org.pipelineframework.plugin.persistence.PersistenceService
 
-            pipeline execute-approved-actions: ActionsDispatchRequest -> FeatureAssemblyReceiptDecision {
-              .command(actions.dispatch.verified@1, id = ActionsCommandId, duplicates = returnRecorded) -> ActionsRunReport
-                .await(
-                  immediate = ActionsAcknowledgement,
-                  timeout = 30m,
+            pipeline of FeatureAssemblyReceiptDecision: execute-approved-actions
+              command ActionsDispatchRequest using actions.dispatch.verified@1 (id = ActionsCommandId, duplicates = returnRecorded)
+                await ActionsAcknowledgement (
+                  timeout     = 30m,
                   correlation = signedResumeToken,
-                  callback = completed(endpoint = ActionsCallbackEndpointResolver, auth = ActionsCallbackAuthenticator),
-                  completion = WorkflowRunObservation |> ActionsCompletionProjector
-                ) as "Dispatch approved Actions workflow with native Await"
-              .query(actions.observe.result@1) -> ResultEvidenceObservation
-                .capture(workspaceId, runId) as "Observe result artifact"
-              .map(ValidateActionsEvidenceService) -> ActionsEvidenceReport as "Validate required result evidence"
-              .map(ProjectFeatureAssemblyReceipt) -> FeatureAssemblyReceiptDecision as "Project admitted feature evidence"
-            }
+                  callback    = completed (endpoint = ActionsCallbackEndpointResolver, auth = ActionsCallbackAuthenticator),
+                  completion  = WorkflowRunObservation via ActionsCompletionProjector
+                )
+                as "Dispatch approved Actions workflow with native Await"
+              query ActionsRunReport using actions.observe.result@1 (capture = [workspaceId, runId])
+                as "Observe result artifact"
+              validate ResultEvidenceObservation using ValidateActionsEvidenceService
+                as "Validate required result evidence"
+              project ActionsEvidenceReport using ProjectFeatureAssemblyReceipt
+                as "Project admitted feature evidence"
 
-            pipeline observe-assembly-retry: FeatureAssemblyStart -> FeatureAssemblyProgress {
-              .map(ScopeFeatureAssemblyRetry) -> ReceiptRead
-              .query(receipts.observe.receipts@1) -> ReceiptRows
-                .capture(tenant, planDigest, readId) as "Load exact feature assembly receipts"
-              .map(SelectFeatureAssemblyWork) -> FeatureAssemblyProgress
-            }
+            pipeline of FeatureAssemblyProgress: observe-assembly-retry
+              scope FeatureAssemblyStart using ScopeFeatureAssemblyRetry
+              query ReceiptRead using receipts.observe.receipts@1 (capture = [tenant, planDigest, readId])
+                as "Load exact feature assembly receipts"
+              select ReceiptRows using SelectFeatureAssemblyWork
 
-            pipeline verify-assembly-receipt: ReceiptCommitted -> FeatureAssemblyContinuation {
-              .map(ReadCommittedFeatureAssemblyReceipt) -> ReceiptRead
-              .query(receipts.observe.receipts@1) -> ReceiptRows
-                .capture(tenant, planDigest, readId) as "Load exact feature assembly receipts"
-              .map(ContinueFeatureAssembly) -> FeatureAssemblyContinuation
-            }
+            pipeline of FeatureAssemblyContinuation: verify-assembly-receipt
+              read ReceiptCommitted using ReadCommittedFeatureAssemblyReceipt
+              query ReceiptRead using receipts.observe.receipts@1 (capture = [tenant, planDigest, readId])
+                as "Load exact feature assembly receipts"
+              continue ReceiptRows using ContinueFeatureAssembly
 
-            pipeline main: ApplicationInput -> ApplicationResult {
-              .map(RouteApplicationService) -> ApplicationChoice as "Select product workspace action"
-              .match -> ApplicationCompletion {
-                executeActionsFixture =>
-                  .map(PrepareActionsFixtureService) -> ActionsDispatchRequest as "Seal server-owned Actions fixture identity"
-                  .call(execute-approved-actions) as "Execute fixture Actions"
-                  .match -> ApplicationCompletion {
-                    fixtureDone(r) => r
-                    assemblyDone(r) => r
-                    receipt => .map(EmitFixtureReceiptFallback) -> FeatureAssemblyReport
-                  }
-                featureAssembly =>
-                  .call(observe-assembly-retry) as "Observe trusted feature retry receipts"
-                  .match -> ApplicationCompletion {
-                    done(report) => report
-                    ready =>
-                      .map(PrepareFeatureAssemblyNode) -> ActionsDispatchRequest as "Prepare ready feature node"
-                      .call(execute-approved-actions) as "Execute and admit selected Actions result"
-                      .match -> ApplicationCompletion {
-                        assemblyDone(report) => report
-                        fixtureDone(report) => report
-                        receipt =>
-                          .map(EmitFeatureAssemblyReceipt) -> ReceiptCommitted
-                            .after(persistence) as "Emit admitted feature receipt"
-                          .call(verify-assembly-receipt) as "Read back admitted feature receipt"
-                          .match -> ApplicationCompletion {
-                            done(report) => report
-                            again => terminal(.recurse() as "Continue feature assembly")
-                          }
-                      }
-                  }
-                mergeHandoff =>
-                  .map(EvaluateMergeHandoffService) -> MergeHandoffReport as "Evaluate accepted merge handoff"
-              }
-              .map(CompleteApplicationService) -> ApplicationResult as "Complete workspace action"
-            }
+            pipeline of ApplicationResult: main
+              route ApplicationInput using RouteApplicationService
+                as "Select product workspace action"
+              match ApplicationChoice to ApplicationCompletion
+                executeActionsFixture:
+                  prepare ActionsFixtureInput using PrepareActionsFixtureService
+                    as "Seal server-owned Actions fixture identity"
+                  pipeline ActionsDispatchRequest using execute-approved-actions
+                    as "Execute fixture Actions"
+                  match FeatureAssemblyReceiptDecision to ApplicationCompletion
+                    fixtureDone:  bypass
+                    assemblyDone: bypass
+                    receipt of FeatureAssemblyReport:
+                      emit FeatureAssemblyReceiptWrite using EmitFixtureReceiptFallback
+                featureAssembly:
+                  pipeline FeatureAssemblyStart using observe-assembly-retry
+                    as "Observe trusted feature retry receipts"
+                  match FeatureAssemblyProgress to ApplicationCompletion
+                    done: bypass
+                    ready:
+                      prepare FeatureAssemblyReady using PrepareFeatureAssemblyNode
+                        as "Prepare ready feature node"
+                      pipeline ActionsDispatchRequest using execute-approved-actions
+                        as "Execute and admit selected Actions result"
+                      match FeatureAssemblyReceiptDecision to ApplicationCompletion
+                        assemblyDone: bypass
+                        fixtureDone:  bypass
+                        receipt:
+                          emit FeatureAssemblyReceiptWrite using EmitFeatureAssemblyReceipt and persist
+                            as "Emit admitted feature receipt"
+                          pipeline ReceiptCommitted using verify-assembly-receipt
+                            as "Read back admitted feature receipt"
+                          match FeatureAssemblyContinuation to ApplicationCompletion
+                            done: bypass
+                            again:
+                              pipeline ApplicationInput using self
+                                as "Continue feature assembly"
+                                terminal
+                mergeHandoff of MergeHandoffReport:
+                  evaluate MergeHandoffInput using EvaluateMergeHandoffService
+                    as "Evaluate accepted merge handoff"
+              complete ApplicationCompletion using CompleteApplicationService
+                as "Complete workspace action"
             """;
 
         Files.createDirectories(tempDir.resolve("types"));
@@ -351,20 +490,17 @@ class TplCompilerFrontendTest {
         assertEquals(2, compiled.sourceManifest().entries().size());
         assertTrue(compiled.sourceSpans().stepSpan("main", "Emit admitted feature receipt").isPresent());
 
-        // Loads cleanly through BOTH canonical v3 loaders!
         PipelineTemplateConfig template = new PipelineTemplateConfigLoader().load(mainPath);
         PipelineYamlConfig yamlCfg = new PipelineYamlConfigLoader().load(mainPath);
 
         assertEquals("All set", template.appName());
         assertEquals(3, yamlCfg.localPipelines().size());
-        // Verify tail-recursion hoisting: CompleteApplicationService comes BEFORE Continue feature assembly!
         List<String> rootStepNames = template.steps().stream().map(s -> s.name()).toList();
         int completeIdx = rootStepNames.indexOf("Complete workspace action");
         int recurseIdx = rootStepNames.indexOf("Continue feature assembly");
         assertTrue(completeIdx >= 0 && recurseIdx > completeIdx,
             "Expected 'Continue feature assembly' hoisted after 'Complete workspace action', got: " + rootStepNames);
 
-        // Verify accepts: on FeatureAssemblyReady and ApplicationInput (OB-3)
         var prepareReady = template.steps().stream()
             .filter(s -> "Prepare ready feature node".equals(s.name()))
             .findFirst().orElseThrow();
@@ -384,49 +520,81 @@ class TplCompilerFrontendTest {
         assertEquals(java.util.Optional.of("$root"), recurseStep.pipelineReference());
         assertEquals(List.of("ApplicationInput"), recurseStep.accepts());
 
-        // Verify inline .after(persistence) wired cleanly to aspect targetSteps!
         var persistenceAspect = yamlCfg.aspects().stream()
-            .filter(a -> "persistence".equals(a.name()))
+            .filter(a -> "persist".equals(a.name()))
             .findFirst().orElseThrow();
         assertEquals("AFTER_STEP", persistenceAspect.position());
         assertEquals(List.of("Emit admitted feature receipt"), persistenceAspect.targetSteps());
     }
 
     @Test
-    void classFreePolyglotPipelineWithTapSideEffectAndZeroJavaLeaks(@TempDir Path tempDir) throws Exception {
+    void classFreePolyglotPipelineWithSideEffectAndZeroJavaLeaks(@TempDir Path tempDir) throws Exception {
         String tpl = """
             module com.example.tier3.ingress
             app "Tier3MixedIngressFlow" via local on compute
 
-            connector risk-http = http.client@1 {
-              baseUri = "http://127.0.0.1:0/api"
-              connection = "risk-api"
-              bearerTokenSecret = "risk-api-token"
-              operations = {
-                "risk.assess": {
-                  method: "GET",
-                  path: "/risk/{accountId}",
-                  queryParams: ["orderSeq", "amount", "expedited"],
-                  successStatus: "200"
-                }
-              }
-            }
+            connector risk-http = http.client@1 (
+              baseUri           = "http://127.0.0.1:0/api",
+              connection        = "risk-api",
+              bearerTokenSecret = "risk-api-token",
+              operations        = (
+                "risk.assess" = (
+                  method        = "GET",
+                  path          = "/risk/{accountId}",
+                  queryParams   = ["orderSeq", "amount", "expedited"],
+                  successStatus = "200"
+                )
+              )
+            )
 
-            record PaymentOrder(orderSeq: int64, accountId: string, amount: decimal, expedited: bool)
-            record RiskAssessment(orderSeq: int64, accountId: string, amount: decimal, expedited: bool, riskTier: string)
-            record ScoredPayment(orderSeq: int64, accountId: string, amount: decimal, expedited: bool, riskTier: string, score: int32)
-            record ExpressSettlement(orderSeq: int64, accountId: string, amount: decimal, channel: string, score: int32)
-            record StandardSettlement(orderSeq: int64, accountId: string, amount: decimal, channel: string, score: int32)
-            union RoutedSettlement = express(ExpressSettlement) | standard(StandardSettlement)
-            record CheckpointDispatch(orderSeq: int64, accountId: string, amount: decimal, branch: string, channel: string, score: int32)
+            record PaymentOrder
+              orderSeq:  int64
+              accountId: string
+              amount:    decimal
+              expedited: bool
+            record RiskAssessment
+              orderSeq:  int64
+              accountId: string
+              amount:    decimal
+              expedited: bool
+              riskTier:  string
+            record ScoredPayment
+              orderSeq:  int64
+              accountId: string
+              amount:    decimal
+              expedited: bool
+              riskTier:  string
+              score:     int32
+            record ExpressSettlement
+              orderSeq:  int64
+              accountId: string
+              amount:    decimal
+              channel:   string
+              score:     int32
+            record StandardSettlement
+              orderSeq:  int64
+              accountId: string
+              amount:    decimal
+              channel:   string
+              score:     int32
+            union RoutedSettlement
+              express:  ExpressSettlement
+              standard: StandardSettlement
+            record CheckpointDispatch
+              orderSeq:  int64
+              accountId: string
+              amount:    decimal
+              branch:    string
+              channel:   string
+              score:     int32
 
-            pipeline main: PaymentOrder -> CheckpointDispatch {
-              .query(risk-http.risk.assess@1) -> RiskAssessment as "Assess Risk"
-              .map(scorePayment) -> ScoredPayment
-              .tap(auditScoredPayment)
-              .map(routeSettlement) -> RoutedSettlement
-              .map(prepareCheckpointDispatch) -> CheckpointDispatch
-            }
+            pipeline of CheckpointDispatch: main
+              query PaymentOrder using risk-http.risk.assess@1
+                as "Assess Risk"
+              score RiskAssessment using scorePayment
+              audit ScoredPayment using auditScoredPayment (sideEffect = true)
+              route ScoredPayment using routeSettlement
+              prepare RoutedSettlement using prepareCheckpointDispatch
             """;
 
         Path tplFile = tempDir.resolve("pipeline.tpl");
@@ -436,7 +604,6 @@ class TplCompilerFrontendTest {
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> steps = (List<Map<String, Object>>) compiled.document().get("steps");
         assertEquals(5, steps.size());
-        // Zero java: leaks on class-free polyglot steps!
         for (Map<String, Object> step : steps) {
             assertFalse(step.containsKey("java"), "Class-free polyglot step must not leak java binding: " + step);
             assertFalse(step.containsKey("service"), "Class-free polyglot step must not emit service class: " + step);
@@ -468,12 +635,13 @@ class TplCompilerFrontendTest {
 
             connector llm = hosted.llm@1
 
-            record InvoiceReq(text: string)
-            record InvoiceRes(supplier: string)
+            record InvoiceReq
+              text: string
+            record InvoiceRes
+              supplier: string
 
-            pipeline main: InvoiceReq -> InvoiceRes {
-              .query(llm.decide@1, config = { instructions: include("./prompts/analysis.md") }) -> InvoiceRes
-            }
+            pipeline of InvoiceRes: main
+              query InvoiceReq using llm.decide@1 (config = (instructions = include("./prompts/analysis.md")))
             """;
         Path tplPath = projectDir.resolve("pipeline.tpl");
         Files.writeString(tplPath, validTpl);
@@ -483,7 +651,6 @@ class TplCompilerFrontendTest {
         assertTrue(firstManifest.entries().stream()
             .anyMatch(e -> e.kind() == SourceManifest.EntryKind.INCLUDE && e.relativePath().equals("prompts/analysis.md")));
 
-        // OB-2: Mutating 1 byte in included prompt mutates manifest digest and resolved instruction string
         Files.writeString(promptFile, "Extract supplier identity strictly from evidence!");
         TplCompilationResult second = TplCompilerFrontend.compile(tplPath);
         assertNotEquals(firstManifest.combinedDigest(), second.sourceManifest().combinedDigest());
@@ -492,7 +659,6 @@ class TplCompilerFrontendTest {
         assertEquals("Extract supplier identity strictly from evidence!",
             yamlCfg.steps().get(0).commandConfig().get("instructions"));
 
-        // OB-2: Path escape outside containment root MUST be rejected with SourceSpan
         String escapingTpl = validTpl.replace("./prompts/analysis.md", "../outside-secret.txt");
         Files.writeString(tplPath, escapingTpl);
         TplDiagnosticException ex = assertThrows(TplDiagnosticException.class,
@@ -505,46 +671,53 @@ class TplCompilerFrontendTest {
         String nonExhaustive = """
             module com.example.bad
             app "Bad" via local
-            record A(id: string)
-            record B(id: string)
-            record Out(id: string)
-            union Choice = a(A) | b(B)
-            pipeline main: Choice -> Out {
-              .match {
-                a => .map(handleA) -> Out
-              }
-            }
+            record A
+              id: string
+            record B
+              id: string
+            record Out
+              id: string
+            union Choice
+              a: A
+              b: B
+            pipeline of Out: main
+              match Choice
+                a: handle A
             """;
         TplDiagnosticException ex1 = assertThrows(TplDiagnosticException.class,
             () -> TplCompilerFrontend.compileString("bad.tpl", nonExhaustive));
-        assertTrue(ex1.getMessage().contains("Non-exhaustive .match"), ex1.getMessage());
+        assertTrue(ex1.getMessage().contains("Non-exhaustive match"), ex1.getMessage());
         assertTrue(ex1.getMessage().contains("b"), ex1.getMessage());
 
         String heterogeneous = """
             module com.example.bad
             app "Bad" via local
-            record A(id: string)
-            record B(id: string)
-            record OutA(id: string)
-            record OutB(id: string)
-            record Final(id: string)
-            union Choice = a(A) | b(B)
-            pipeline main: Choice -> Final {
-              .match {
-                a => .map(handleA) -> OutA
-                b => .map(handleB) -> OutB
-              }
-              .map(finish) -> Final
-            }
+            record A
+              id: string
+            record B
+              id: string
+            record OutA
+              id: string
+            record OutB
+              id: string
+            record Final
+              id: string
+            union Choice
+              a: A
+              b: B
+            pipeline of Final: main
+              match Choice
+                a of OutA: handleA A
+                b of OutB: handleB B
+              finish Final
             """;
         TplDiagnosticException ex2 = assertThrows(TplDiagnosticException.class,
             () -> TplCompilerFrontend.compileString("hetero.tpl", heterogeneous));
-        assertTrue(ex2.getMessage().contains("Heterogeneous .match"), ex2.getMessage());
+        assertTrue(ex2.getMessage().contains("Heterogeneous match"), ex2.getMessage());
     }
 
     @Test
     void rejectsCyclicImportsAndLocatorAmbiguityBetweenYamlAndTpl(@TempDir Path tempDir) throws Exception {
-        // Cyclic import
         Path cycleDir = tempDir.resolve("cycle");
         Files.createDirectories(cycleDir);
         Files.writeString(cycleDir.resolve("a.tpl"), "import ./b.tpl\n");
@@ -553,11 +726,10 @@ class TplCompilerFrontendTest {
             () -> TplCompilerFrontend.compile(cycleDir.resolve("a.tpl")));
         assertTrue(cycleEx.getMessage().contains("Cyclic TPL import"), cycleEx.getMessage());
 
-        // Locator discovery: finds pipeline.tpl, ignores helper *.tpl, rejects pipeline.tpl + pipeline.yaml
         Path modDir = tempDir.resolve("mod");
         Files.createDirectories(modDir.resolve("config"));
         Files.writeString(modDir.resolve("config/pipeline.tpl"), "module com.example\n");
-        Files.writeString(modDir.resolve("config/types.tpl"), "record Foo(id: string)\n");
+        Files.writeString(modDir.resolve("config/types.tpl"), "record Foo\n  id: string\n");
 
         PipelineYamlConfigLocator locator = new PipelineYamlConfigLocator();
         assertEquals(modDir.resolve("config/pipeline.tpl"), locator.locate(modDir).orElseThrow());
@@ -568,7 +740,7 @@ class TplCompilerFrontendTest {
     }
 
     @Test
-    void csvPaymentsStreamingKafkaAwaitAndObjectBoundariesLowerCleanly(@TempDir Path tempDir) throws Exception {
+    void csvPaymentsStreamingStarCardinalityKafkaAwaitAndObjectBoundariesLowerCleanly(@TempDir Path tempDir) throws Exception {
         String tpl = """
             module org.pipelineframework.csv
             app "csv-payments" via grpc
@@ -581,68 +753,87 @@ class TplCompilerFrontendTest {
             import java org.pipelineframework.csv.common.mapper.PaymentRecordRepresentationMapper
             import java org.pipelineframework.csv.common.mapper.PaymentOutputPersistenceMapper
 
-            source csv-payment-files = object.filesystem {
-              root = "../input-csv-file-processing-svc/csv"
-              prefix = ""
-              include = ["*.csv"]
-              poll = { enabled: true, interval: 10s, batchSize: 50 }
-              identity = { fields: [provider, container, key, etag] }
-              payload = { mode: reference }
-            }
+            source csv-payment-files = object.filesystem (
+              root     = "../input-csv-file-processing-svc/csv",
+              prefix   = "",
+              include  = ["*.csv"],
+              poll     = (enabled = true, interval = 10s, batchSize = 50),
+              identity = (fields = [provider, container, key, etag]),
+              payload  = (mode = reference)
+            )
 
-            publish csv-payment-output-files = object.filesystem {
-              root = "../input-csv-file-processing-svc/csv"
-              keyTemplate = "{groupKey}.out"
-              contentType = "text/csv"
-              grouping = { maxOpenGroups: 1 }
-            }
+            publish csv-payment-output-files = object.filesystem (
+              root        = "../input-csv-file-processing-svc/csv",
+              keyTemplate = "{groupKey}.out",
+              contentType = "text/csv",
+              grouping    = (maxOpenGroups = 1)
+            )
 
-            aspect persistence = org.pipelineframework.plugin.persistence.PersistenceService {
+            plugin persist = org.pipelineframework.plugin.persistence.PersistenceService (
               enabledTargets = [GRPC_SERVICE, CLIENT_STEP, GRPC_SERVICE_SIDE_EFFECT_ONLY]
-            }
+            )
 
-            record CsvPaymentsInputFile(filepath: path, csvFolderPath: path)
-            record PaymentRecord(id: uuid, csvId: string, recipient: string, amount: decimal, currency: currency, csvPaymentsInputFilePath: path)
-              @mapping(persistence, org.pipelineframework.csv.common.domain.PaymentRecord, via = PaymentRecordRepresentationMapper)
-              @mapping(opencsv, org.pipelineframework.csv.common.domain.PaymentRecord, via = PaymentRecordRepresentationMapper)
-            record ApprovedPaymentStatus(reference: string, paymentRecord: PaymentRecord)
-            record UnapprovedPaymentStatus(reference: string, paymentRecord: PaymentRecord)
-            record ApprovedPaymentOutput(csvId: string, fee: decimal)
-            record UnapprovedPaymentOutput(csvId: string, fee: decimal)
-            record PaymentOutput(csvId: string, fee: decimal)
-              @mapping(persistence, org.pipelineframework.csv.common.domain.PaymentOutput, via = PaymentOutputPersistenceMapper)
+            record CsvPaymentsInputFile
+              filepath:      path
+              csvFolderPath: path
+            record PaymentRecord
+              id:                       uuid
+              csvId:                    string
+              recipient:                string
+              amount:                   decimal
+              currency:                 currency
+              csvPaymentsInputFilePath: path
+              mapping persistence to org.pipelineframework.csv.common.domain.PaymentRecord via PaymentRecordRepresentationMapper
+              mapping opencsv     to org.pipelineframework.csv.common.domain.PaymentRecord via PaymentRecordRepresentationMapper
+            record ApprovedPaymentStatus
+              reference:     string
+              paymentRecord: PaymentRecord
+            record UnapprovedPaymentStatus
+              reference:     string
+              paymentRecord: PaymentRecord
+            record ApprovedPaymentOutput
+              csvId: string
+              fee:   decimal
+            record UnapprovedPaymentOutput
+              csvId: string
+              fee:   decimal
+            record PaymentOutput
+              csvId: string
+              fee:   decimal
+              mapping persistence to org.pipelineframework.csv.common.domain.PaymentOutput via PaymentOutputPersistenceMapper
 
-            union PaymentStatus = approved(ApprovedPaymentStatus) | unapproved(UnapprovedPaymentStatus)
-            union PaymentOutputBranch = approved(ApprovedPaymentOutput) | unapproved(UnapprovedPaymentOutput)
+            union PaymentStatus
+              approved:   ApprovedPaymentStatus
+              unapproved: UnapprovedPaymentStatus
+            union PaymentOutputBranch
+              approved:   ApprovedPaymentOutput
+              unapproved: UnapprovedPaymentOutput
 
-            pipeline main: CsvPaymentsInputFile -> PaymentOutput {
+            pipeline of PaymentOutput*: main
               from csv-payment-files via CsvPaymentFileObjectMapper
-
-              .flatMap(ProcessCsvPaymentsInputService) -> PaymentStatus
-                .inboundMapper(CsvPaymentsInputFileGrpcMapper)
-                .after(persistence)
-                .await(
-                  immediate = PaymentRecord,
-                  timeout = 5m,
+              process CsvPaymentsInputFile using ProcessCsvPaymentsInputService via CsvPaymentsInputFileGrpcMapper and persist
+                as "Process Csv Payments Input"
+                await PaymentRecord (
+                  timeout     = 5m,
                   idempotency = [csvPaymentsInputFilePath, csvId, recipient, amount, currency],
                   correlation = signedResumeToken,
-                  transport = kafka(
-                    request = { topic: "csv-payments.payment.requests", key: correlationId },
-                    response = { topic: "csv-payments.payment.results" },
-                    group = "csv-payments-orchestrator"
+                  transport   = kafka (
+                    request  = (topic = "csv-payments.payment.requests", key = correlationId),
+                    response = (topic = "csv-payments.payment.results"),
+                    group    = "csv-payments-orchestrator"
                   )
-                ) as "Process Csv Payments Input"
-              .match -> PaymentOutputBranch {
-                approved   => .map(ProcessApprovedPaymentStatusService) -> ApprovedPaymentOutput as "Process Approved Payment Status"
-                unapproved => .map(ProcessUnapprovedPaymentStatusService) -> UnapprovedPaymentOutput as "Process Unapproved Payment Status"
-              }
-              .map(ProcessFinalizePaymentOutputService) -> PaymentOutput
-                .outboundMapper(PaymentOutputGrpcMapper)
-                .after(persistence)
-                .terminal as "Finalize Payment Output"
-
+                )
+              match PaymentStatus* to PaymentOutputBranch*
+                approved of ApprovedPaymentOutput:
+                  process ApprovedPaymentStatus
+                    as "Process Approved Payment Status"
+                unapproved of UnapprovedPaymentOutput:
+                  process UnapprovedPaymentStatus
+                    as "Process Unapproved Payment Status"
+              finalize PaymentOutputBranch* using ProcessFinalizePaymentOutputService (outboundMapper = PaymentOutputGrpcMapper) and persist
+                as "Finalize Payment Output"
+                terminal
               to csv-payment-output-files via CsvPaymentOutputPublishMapper
-            }
             """;
 
         Path tplPath = tempDir.resolve("pipeline.tpl");
@@ -655,6 +846,9 @@ class TplCompilerFrontendTest {
         assertEquals("GRPC", template.transport());
         assertEquals(4, template.steps().size());
         assertEquals("ONE_TO_MANY", template.steps().get(0).cardinality());
+        assertEquals("ONE_TO_ONE", template.steps().get(1).cardinality());
+        assertEquals("ONE_TO_ONE", template.steps().get(2).cardinality());
+        assertEquals("ONE_TO_ONE", template.steps().get(3).cardinality());
         assertEquals(java.util.Optional.of("PaymentRecord"), template.steps().get(0).deferredOperationOutputTypeName());
         assertTrue(template.steps().get(3).terminal());
         assertEquals("csv-payment-files", yamlCfg.input().object().source());
@@ -665,6 +859,36 @@ class TplCompilerFrontendTest {
     }
 
     @Test
+    void starCardinalityDeducesOneToManyManyToOneAndManyToMany() {
+        String tpl = """
+            module com.example.stream
+            app "Stream Cardinality" via local
+
+            record CsvFile
+              path: string
+            record Row
+              value: string
+            record WindowedRow
+              value: string
+            record BatchSummary
+              count: int64
+
+            pipeline of BatchSummary: summarizeCsv
+              parse CsvFile
+              window Row* (streaming = true)
+              summarize WindowedRow*
+            """;
+
+        TplCompilationResult res = TplCompilerFrontend.compileString("stream.tpl", tpl);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> steps = (List<Map<String, Object>>) res.document().get("steps");
+        assertEquals(3, steps.size());
+        assertEquals("ONE_TO_MANY", steps.get(0).get("cardinality"));
+        assertEquals("MANY_TO_MANY", steps.get(1).get("cardinality"));
+        assertEquals("MANY_TO_ONE", steps.get(2).get("cardinality"));
+    }
+
+    @Test
     void loadsTplTransparentlyFromRawInputStreamForRuntimeClasspathLoaders() {
         String tpl = """
             // Leading comment before TPL header
@@ -672,12 +896,13 @@ class TplCompilerFrontendTest {
             app "StreamApp" via local on compute
 
             connector fx-api = http.client@1
-            record Req(id: string)
-            record Res(id: string)
+            record Req
+              id: string
+            record Res
+              id: string
 
-            pipeline main: Req -> Res {
-              .query(fx-api.fx.quote@1) -> Res
-            }
+            pipeline of Res: main
+              query Req using fx-api.fx.quote@1
             """;
         var stream = new java.io.ByteArrayInputStream(tpl.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         PipelineYamlConfig loaded = new PipelineYamlConfigLoader().load(stream);

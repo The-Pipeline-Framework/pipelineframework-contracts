@@ -29,6 +29,10 @@ import org.pipelineframework.tpl.TplToken.Kind;
 
 /**
  * Hand-written JDK 21 recursive-descent parser for The Pipeline Language ({@code .tpl}).
+ *
+ * <p>Uses spaces-only indentation blocks (no braces, no {@code =>}, no {@code |>}) and the
+ * austere {@code <verb> <InputType>[*] [using <target>] [via <mapper>] [and <plugin>]* [(params)]}
+ * sentence grammar.
  */
 public final class TplParser {
 
@@ -59,6 +63,7 @@ public final class TplParser {
     }
 
     private TplFile parseFile() {
+        skipNewlines();
         SourceSpan startSpan = current().span();
         Optional<String> modulePackage = Optional.empty();
         Optional<AppDecl> app = Optional.empty();
@@ -67,15 +72,15 @@ public final class TplParser {
         List<ConnectorDecl> connectors = new ArrayList<>();
         List<BoundaryDecl> sources = new ArrayList<>();
         List<BoundaryDecl> publishes = new ArrayList<>();
-        List<AspectDecl> aspects = new ArrayList<>();
+        List<PluginDecl> plugins = new ArrayList<>();
         List<BlockUseDecl> blockUses = new ArrayList<>();
         List<TypeDecl> types = new ArrayList<>();
         List<PipelineDecl> pipelines = new ArrayList<>();
 
         while (!at(Kind.EOF)) {
-            if (at(Kind.SEMICOLON)) {
-                advance();
-                continue;
+            skipNewlines();
+            if (at(Kind.EOF)) {
+                break;
             }
             TplToken head = current();
             if (head.isWord("module")) {
@@ -84,6 +89,7 @@ public final class TplParser {
                 }
                 advance();
                 modulePackage = Optional.of(parseDottedIdent());
+                expectLineEnd();
             } else if (head.isWord("app")) {
                 if (app.isPresent()) {
                     throw error(head, "Duplicate 'app' declaration");
@@ -102,8 +108,10 @@ public final class TplParser {
                 sources.add(parseBoundaryDecl("source"));
             } else if (head.isWord("publish")) {
                 publishes.add(parseBoundaryDecl("publish"));
+            } else if (head.isWord("plugin")) {
+                plugins.add(parsePluginDecl());
             } else if (head.isWord("aspect")) {
-                aspects.add(parseAspectDecl());
+                throw error(head, "'aspect' has been replaced by 'plugin' in .tpl (e.g. 'plugin persist = ...')");
             } else if (head.isWord("use")) {
                 blockUses.add(parseBlockUseDecl());
             } else if (head.isWord("java")) {
@@ -114,152 +122,253 @@ public final class TplParser {
                 pipelines.add(parsePipelineDecl());
             } else {
                 throw error(head, "Unexpected top-level token '" + head.text()
-                    + "' (expected module, app, import, connector, source, publish, aspect, use, java, record, wrap, alias, union, or pipeline)");
+                    + "' (expected module, app, import, connector, source, publish, plugin, use, java, record, wrap, alias, union, or pipeline)");
             }
         }
 
-        SourceSpan fileSpan = startSpan.through(current().span());
+        SourceSpan endSpan = tokens.size() >= 2 ? tokens.get(tokens.size() - 2).span() : startSpan;
         return new TplFile(
-            resource, fileSpan, modulePackage, app, imports, javaImports,
-            connectors, sources, publishes, aspects, blockUses, types, pipelines);
+            resource,
+            startSpan.through(endSpan),
+            modulePackage,
+            app,
+            imports,
+            javaImports,
+            connectors,
+            sources,
+            publishes,
+            plugins,
+            blockUses,
+            types,
+            pipelines);
     }
 
     private AppDecl parseAppDecl() {
-        TplToken start = expectWord("app");
+        TplToken kw = expectWord("app");
         TplToken nameTok = expect(Kind.STRING, "application name string");
         Optional<String> transport = Optional.empty();
         Optional<String> platform = Optional.empty();
-        while (current().isWord("via") || current().isWord("on")) {
-            if (current().isWord("via")) {
-                advance();
-                TplToken t = expect(Kind.IDENT, "transport mode (grpc, rest, local)");
-                transport = Optional.of(t.text());
-            } else if (current().isWord("on")) {
-                advance();
-                TplToken p = expect(Kind.IDENT, "platform mode (compute, function)");
-                platform = Optional.of(p.text());
-            }
+        SourceSpan end = nameTok.span();
+        if (current().isWord("via")) {
+            advance();
+            TplToken t = expect(Kind.IDENT, "transport mode (grpc, rest, or local)");
+            transport = Optional.of(t.text());
+            end = t.span();
         }
-        return new AppDecl(nameTok.text(), transport, platform, start.span().through(previous().span()));
+        if (current().isWord("on")) {
+            advance();
+            TplToken p = expect(Kind.IDENT, "platform mode (compute or function)");
+            platform = Optional.of(p.text());
+            end = p.span();
+        }
+        expectLineEnd();
+        return new AppDecl(nameTok.text(), transport, platform, kw.span().through(end));
     }
 
-    private ImportDecl parseModuleImport(SourceSpan startSpan) {
-        String path;
-        if (at(Kind.STRING)) {
-            path = advance().text();
-        } else {
-            path = parseUnquotedRelativePath();
-        }
-        return new ImportDecl(path, startSpan.through(previous().span()));
-    }
-
-    private String parseUnquotedRelativePath() {
-        StringBuilder sb = new StringBuilder();
-        TplToken first = current();
-        if (!at(Kind.DOT) && !at(Kind.DOTDOT) && !at(Kind.IDENT)) {
-            throw error(first, "Expected relative .tpl import path (e.g. ./types/github.tpl or \"./types/github.tpl\")");
-        }
-        TplToken prev = advance();
-        sb.append(prev.text());
-        while (!at(Kind.EOF) && current().immediatelyFollows(prev)
-            && (at(Kind.DOT) || at(Kind.DOTDOT) || at(Kind.SLASH)
-                || at(Kind.IDENT) || at(Kind.MINUS) || at(Kind.INT) || at(Kind.DECIMAL))) {
-            prev = advance();
-            sb.append(prev.text());
-        }
-        return sb.toString();
-    }
-
-    private JavaImportDecl parseJavaImport(SourceSpan startSpan) {
+    private JavaImportDecl parseJavaImport(SourceSpan importSpan) {
         expectWord("java");
         StringBuilder sb = new StringBuilder();
-        sb.append(expect(Kind.IDENT, "Java package or class identifier").text());
+        TplToken first = expect(Kind.IDENT, "Java package or class identifier");
+        sb.append(first.text());
+        SourceSpan end = first.span();
         boolean wildcard = false;
         while (at(Kind.DOT)) {
             advance();
             if (at(Kind.STAR)) {
-                advance();
+                TplToken star = advance();
                 wildcard = true;
+                end = star.span();
                 break;
             }
-            sb.append('.').append(expect(Kind.IDENT, "Java package or class segment").text());
+            TplToken seg = expect(Kind.IDENT, "Java identifier");
+            sb.append('.').append(seg.text());
+            end = seg.span();
         }
-        return new JavaImportDecl(sb.toString(), wildcard, startSpan.through(previous().span()));
+        expectLineEnd();
+        return new JavaImportDecl(sb.toString(), wildcard, importSpan.through(end));
+    }
+
+    private ImportDecl parseModuleImport(SourceSpan importSpan) {
+        if (at(Kind.STRING)) {
+            TplToken pathTok = advance();
+            expectLineEnd();
+            return new ImportDecl(pathTok.text(), importSpan.through(pathTok.span()));
+        }
+        StringBuilder sb = new StringBuilder();
+        TplToken first = current();
+        SourceSpan end = first.span();
+        if (at(Kind.DOT)) {
+            sb.append(advance().text());
+        } else if (at(Kind.DOTDOT)) {
+            sb.append(advance().text());
+        } else if (at(Kind.IDENT)) {
+            sb.append(advance().text());
+        } else {
+            throw error(first, "Expected relative .tpl import path (e.g. ./types/common.tpl)");
+        }
+        while (!at(Kind.EOF) && !at(Kind.NEWLINE) && !at(Kind.DEDENT)) {
+            TplToken next = current();
+            if (next.kind() == Kind.SLASH || next.kind() == Kind.DOT || next.kind() == Kind.DOTDOT
+                || next.kind() == Kind.MINUS || next.kind() == Kind.IDENT || next.kind() == Kind.INT) {
+                if (!next.immediatelyFollows(previous())) {
+                    break;
+                }
+                sb.append(advance().text());
+                end = next.span();
+            } else {
+                break;
+            }
+        }
+        String raw = sb.toString();
+        if (!raw.endsWith(".tpl")) {
+            throw new TplDiagnosticException(importSpan.through(end),
+                "Imported TPL module path must end with '.tpl', got '" + raw + "'");
+        }
+        expectLineEnd();
+        return new ImportDecl(raw, importSpan.through(end));
     }
 
     private ConnectorDecl parseConnectorDecl() {
-        TplToken start = expectWord("connector");
+        TplToken kw = expectWord("connector");
         String name = parseKebabIdent();
         expect(Kind.EQUALS, "'='");
         String provider = parseDottedKebabIdent();
         int version = 1;
+        SourceSpan end = previous().span();
         if (at(Kind.AT)) {
             advance();
-            version = parseInt("connector provider version");
+            TplToken verTok = expect(Kind.INT, "connector version integer");
+            version = parsePositiveInt(verTok, "connector version");
+            end = verTok.span();
         }
-        Map<String, ValueExpr> config = at(Kind.LBRACE) ? parseMapBlock().entries() : Map.of();
-        return new ConnectorDecl(name, provider, version, config, start.span().through(previous().span()));
+        Map<String, ValueExpr> config = new LinkedHashMap<>();
+        if (at(Kind.LPAREN)) {
+            MapVal params = parseParamMap();
+            config.putAll(params.entries());
+            end = params.span();
+        }
+        expectLineEnd();
+        return new ConnectorDecl(name, provider, version, config, kw.span().through(end));
     }
 
     private BoundaryDecl parseBoundaryDecl(String keyword) {
-        TplToken start = expectWord(keyword);
+        TplToken kw = expectWord(keyword);
         String name = parseKebabIdent();
         expect(Kind.EQUALS, "'='");
         String kind = parseKebabIdent();
-        String provider;
-        if (at(Kind.DOT)) {
-            advance();
-            provider = parseDottedKebabIdent();
-        } else {
-            provider = kind;
-            kind = "object";
+        expect(Kind.DOT, "'.'");
+        String provider = parseDottedKebabIdent();
+        SourceSpan end = previous().span();
+        Map<String, ValueExpr> config = new LinkedHashMap<>();
+        if (at(Kind.LPAREN)) {
+            MapVal params = parseParamMap();
+            config.putAll(params.entries());
+            end = params.span();
         }
-        Map<String, ValueExpr> config = at(Kind.LBRACE) ? parseMapBlock().entries() : Map.of();
-        return new BoundaryDecl(name, kind, provider, config, start.span().through(previous().span()));
+        expectLineEnd();
+        return new BoundaryDecl(name, kind, provider, config, kw.span().through(end));
     }
 
-    private AspectDecl parseAspectDecl() {
-        TplToken start = expectWord("aspect");
+    private PluginDecl parsePluginDecl() {
+        TplToken kw = expectWord("plugin");
         String name = parseKebabIdent();
         expect(Kind.EQUALS, "'='");
-        String implClass = parseDottedIdent();
-        Map<String, ValueExpr> config = at(Kind.LBRACE) ? parseMapBlock().entries() : Map.of();
-        return new AspectDecl(name, implClass, config, start.span().through(previous().span()));
+        String impl = parseDottedIdent();
+        SourceSpan end = previous().span();
+        Map<String, ValueExpr> config = new LinkedHashMap<>();
+        if (at(Kind.LPAREN)) {
+            MapVal params = parseParamMap();
+            config.putAll(params.entries());
+            end = params.span();
+        }
+        expectLineEnd();
+        return new PluginDecl(name, impl, config, kw.span().through(end));
     }
 
     private BlockUseDecl parseBlockUseDecl() {
-        TplToken start = expectWord("use");
+        TplToken useKw = expectWord("use");
         expectWord("block");
-        StringBuilder qid = new StringBuilder(parseDottedKebabIdent());
-        if (at(Kind.SLASH)) {
-            advance();
-            qid.append('/').append(parseDottedKebabIdent());
-        }
+        String namespace = parseDottedKebabIdent();
+        expect(Kind.SLASH, "'/'");
+        String blockName = parseKebabIdent();
+        String qualifiedId = namespace + "/" + blockName;
+        SourceSpan end = previous().span();
         Optional<String> alias = Optional.empty();
         if (current().isWord("as")) {
             advance();
             alias = Optional.of(parseKebabIdent());
+            end = previous().span();
         }
-        Map<String, ValueExpr> bindings = Map.of();
-        if (current().isWord("bind")) {
+        expectLineEnd();
+        Map<String, ValueExpr> bindings = new LinkedHashMap<>();
+        if (at(Kind.INDENT)) {
             advance();
-            bindings = parseMapBlock().entries();
+            while (!at(Kind.DEDENT) && !at(Kind.EOF)) {
+                skipNewlines();
+                if (at(Kind.DEDENT) || at(Kind.EOF)) {
+                    break;
+                }
+                expectWord("bind");
+                String capability = parseDottedKebabIdent();
+                expectWord("to");
+                ValueExpr target = parseBlockBindValue();
+                if (bindings.putIfAbsent(capability, target) != null) {
+                    throw new TplDiagnosticException(target.span(),
+                        "Duplicate block capability binding for '" + capability + "'");
+                }
+                end = target.span();
+                expectLineEnd();
+            }
+            expect(Kind.DEDENT, "end of block bindings");
         }
-        return new BlockUseDecl(qid.toString(), alias, bindings, start.span().through(previous().span()));
+        return new BlockUseDecl(qualifiedId, alias, bindings, useKw.span().through(end));
     }
 
-    private void parseJavaPackageBlock(List<TypeDecl> types) {
-        expectWord("java");
-        String packageName = parseDottedIdent();
-        expect(Kind.LBRACE, "'{'");
-        while (!at(Kind.RBRACE) && !at(Kind.EOF)) {
-            if (at(Kind.SEMICOLON)) {
-                advance();
-                continue;
+    private ValueExpr parseBlockBindValue() {
+        TplToken tok = current();
+        if (tok.isWord("command") || tok.isWord("query")) {
+            boolean isCommand = tok.isWord("command");
+            advance();
+            Map<String, ValueExpr> entries = new LinkedHashMap<>();
+            entries.put("kind", new StringVal(isCommand ? "command" : "query", tok.span()));
+            SourceSpan end = tok.span();
+            if (!at(Kind.LPAREN) && !at(Kind.NEWLINE) && !at(Kind.DEDENT) && !at(Kind.EOF)) {
+                String connector = parseDottedKebabIdent();
+                entries.put("using", new IdentVal(connector, previous().span()));
+                end = previous().span();
             }
-            types.add(parseTypeDecl(Optional.of(packageName)));
+            if (at(Kind.LPAREN)) {
+                MapVal params = parseParamMap();
+                for (var e : params.entries().entrySet()) {
+                    String k = e.getKey();
+                    if ("id".equals(k)) {
+                        entries.put("commandIdGenerator", e.getValue());
+                    } else if ("duplicates".equals(k)) {
+                        entries.put("duplicatePolicy", e.getValue());
+                    } else {
+                        entries.put(k, e.getValue());
+                    }
+                }
+                end = params.span();
+            }
+            return new MapVal(entries, tok.span().through(end));
         }
-        expect(Kind.RBRACE, "'}'");
+        return parseValueExpr();
+    }
+
+    private void parseJavaPackageBlock(List<TypeDecl> out) {
+        expectWord("java");
+        String pkg = parseDottedIdent();
+        expectLineEnd();
+        expect(Kind.INDENT, "indented type declarations under 'java " + pkg + "'");
+        while (!at(Kind.DEDENT) && !at(Kind.EOF)) {
+            skipNewlines();
+            if (at(Kind.DEDENT) || at(Kind.EOF)) {
+                break;
+            }
+            out.add(parseTypeDecl(Optional.of(pkg)));
+        }
+        expect(Kind.DEDENT, "end of java package block");
     }
 
     private TypeDecl parseTypeDecl(Optional<String> javaPackage) {
@@ -280,31 +389,45 @@ public final class TplParser {
     }
 
     private RecordDecl parseRecordDecl(Optional<String> javaPackage) {
-        TplToken start = expectWord("record");
-        String name = expect(Kind.IDENT, "record type name").text();
+        TplToken kw = expectWord("record");
+        TplToken nameTok = expect(Kind.IDENT, "record name");
+        Optional<String> javaClass = resolveOptionalJavaClass(javaPackage, nameTok.text());
+        SourceSpan end = previous().span();
+        expectLineEnd();
+
         List<FieldDecl> fields = new ArrayList<>();
-        if (at(Kind.LPAREN) || at(Kind.LBRACE)) {
-            Kind close = at(Kind.LPAREN) ? Kind.RPAREN : Kind.RBRACE;
+        List<MappingDecl> mappings = new ArrayList<>();
+        if (at(Kind.INDENT)) {
             advance();
-            while (!at(close) && !at(Kind.EOF)) {
-                fields.add(parseFieldDecl());
-                if (at(Kind.COMMA) || at(Kind.SEMICOLON)) {
-                    advance();
+            while (!at(Kind.DEDENT) && !at(Kind.EOF)) {
+                skipNewlines();
+                if (at(Kind.DEDENT) || at(Kind.EOF)) {
+                    break;
+                }
+                if (current().isWord("mapping") && !isFieldColonAhead()) {
+                    MappingDecl m = parseMappingLine();
+                    mappings.add(m);
+                    end = m.span();
+                } else {
+                    FieldDecl f = parseFieldLine();
+                    fields.add(f);
+                    end = f.span();
                 }
             }
-            expect(close, close == Kind.RPAREN ? "')'" : "'}'");
+            expect(Kind.DEDENT, "end of record '" + nameTok.text() + "'");
         }
-        Optional<String> javaClass = resolveJavaClassClause(javaPackage, name);
-        List<MappingAnnotation> mappings = parseTypeAnnotations(javaClass);
-        // Allow @java(...) annotation as well
-        javaClass = extractJavaAnnotationOverride(javaClass, mappings);
-        List<MappingAnnotation> pureMappings = mappings.stream()
-            .filter(m -> !"@java".equals(m.surface()))
-            .toList();
-        return new RecordDecl(name, fields, javaClass, pureMappings, start.span().through(previous().span()));
+        return new RecordDecl(nameTok.text(), fields, javaClass, mappings, kw.span().through(end));
     }
 
-    private FieldDecl parseFieldDecl() {
+    private boolean isFieldColonAhead() {
+        // Distinguish field named "mapping: string" / "mapping?: string" from "mapping persistence to ..."
+        if (peekAt(1).kind() == Kind.COLON) {
+            return true;
+        }
+        return peekAt(1).kind() == Kind.QUESTION && peekAt(2).kind() == Kind.COLON;
+    }
+
+    private FieldDecl parseFieldLine() {
         TplToken nameTok = expect(Kind.IDENT, "field name");
         boolean optionalPresence = false;
         if (at(Kind.QUESTION)) {
@@ -312,554 +435,668 @@ public final class TplParser {
             optionalPresence = true;
         }
         expect(Kind.COLON, "':'");
-        TypeRef typeRef = parseTypeRef();
+        TypeRef typeRef = parseTypeRef(false);
+        SourceSpan end = typeRef.span();
         Map<String, ValueExpr> constraints = new LinkedHashMap<>();
-        if (current().isWord("where")) {
-            advance();
-            parseConstraintClauses(constraints);
+        if (at(Kind.LPAREN)) {
+            MapVal params = parseParamMap();
+            constraints.putAll(params.entries());
+            end = params.span();
         }
-        return new FieldDecl(nameTok.text(), optionalPresence, typeRef, constraints,
-            nameTok.span().through(previous().span()));
+        expectLineEnd();
+        return new FieldDecl(nameTok.text(), optionalPresence, typeRef, constraints, nameTok.span().through(end));
     }
 
     private WrapDecl parseWrapDecl(Optional<String> javaPackage) {
-        TplToken start = expectWord("wrap");
-        String name = expect(Kind.IDENT, "wrapper type name").text();
+        TplToken kw = expectWord("wrap");
+        TplToken nameTok = expect(Kind.IDENT, "wrapper type name");
+        Optional<String> javaClass = resolveOptionalJavaClass(javaPackage, nameTok.text());
         expect(Kind.EQUALS, "'='");
-        TypeRef wrapped = parseTypeRef();
+        TypeRef wrapped = parseTypeRef(false);
+        SourceSpan end = wrapped.span();
         Map<String, ValueExpr> constraints = new LinkedHashMap<>();
-        if (current().isWord("where")) {
-            advance();
-            parseConstraintClauses(constraints);
+        if (at(Kind.LPAREN)) {
+            MapVal params = parseParamMap();
+            constraints.putAll(params.entries());
+            end = params.span();
         }
-        Optional<String> javaClass = resolveJavaClassClause(javaPackage, name);
-        List<MappingAnnotation> annotations = parseTypeAnnotations(javaClass);
-        javaClass = extractJavaAnnotationOverride(javaClass, annotations);
-        List<MappingAnnotation> pureMappings = annotations.stream()
-            .filter(m -> !"@java".equals(m.surface()))
-            .toList();
-        return new WrapDecl(name, wrapped, constraints, javaClass, pureMappings,
-            start.span().through(previous().span()));
+        expectLineEnd();
+        List<MappingDecl> mappings = parseIndentedMappings();
+        if (!mappings.isEmpty()) {
+            end = mappings.get(mappings.size() - 1).span();
+        }
+        return new WrapDecl(nameTok.text(), wrapped, constraints, javaClass, mappings, kw.span().through(end));
     }
 
     private AliasDecl parseAliasDecl(Optional<String> javaPackage) {
-        TplToken start = expectWord("alias");
-        String name = expect(Kind.IDENT, "alias type name").text();
+        TplToken kw = expectWord("alias");
+        TplToken nameTok = expect(Kind.IDENT, "alias type name");
+        Optional<String> javaClass = resolveOptionalJavaClass(javaPackage, nameTok.text());
         expect(Kind.EQUALS, "'='");
-        TypeRef target = parseTypeRef();
-        Optional<String> javaClass = resolveJavaClassClause(javaPackage, name);
-        return new AliasDecl(name, target, javaClass, start.span().through(previous().span()));
+        TypeRef target = parseTypeRef(false);
+        expectLineEnd();
+        return new AliasDecl(nameTok.text(), target, javaClass, kw.span().through(target.span()));
     }
 
     private UnionDecl parseUnionDecl(Optional<String> javaPackage) {
-        TplToken start = expectWord("union");
-        String name = expect(Kind.IDENT, "union type name").text();
-        expect(Kind.EQUALS, "'='");
+        TplToken kw = expectWord("union");
+        TplToken nameTok = expect(Kind.IDENT, "union type name");
+        Optional<String> javaClass = resolveOptionalJavaClass(javaPackage, nameTok.text());
+        expectLineEnd();
+        expect(Kind.INDENT, "indented union variants under 'union " + nameTok.text() + "'");
         List<UnionVariantDecl> variants = new ArrayList<>();
-        if (at(Kind.PIPE)) {
-            advance();
+        List<MappingDecl> mappings = new ArrayList<>();
+        SourceSpan end = nameTok.span();
+        while (!at(Kind.DEDENT) && !at(Kind.EOF)) {
+            skipNewlines();
+            if (at(Kind.DEDENT) || at(Kind.EOF)) {
+                break;
+            }
+            if (current().isWord("mapping") && !isFieldColonAhead()) {
+                MappingDecl m = parseMappingLine();
+                mappings.add(m);
+                end = m.span();
+            } else {
+                TplToken discTok = expect(Kind.IDENT, "union variant name");
+                expect(Kind.COLON, "':'");
+                TypeRef payload = parseTypeRef(false);
+                expectLineEnd();
+                variants.add(new UnionVariantDecl(discTok.text(), payload, discTok.span().through(payload.span())));
+                end = payload.span();
+            }
         }
-        variants.add(parseUnionVariant());
-        while (at(Kind.PIPE)) {
-            advance();
-            variants.add(parseUnionVariant());
+        expect(Kind.DEDENT, "end of union '" + nameTok.text() + "'");
+        if (variants.isEmpty()) {
+            throw new TplDiagnosticException(kw.span(), "Union '" + nameTok.text() + "' must declare at least one variant");
         }
-        Optional<String> javaClass = resolveJavaClassClause(javaPackage, name);
-        List<MappingAnnotation> annotations = parseTypeAnnotations(javaClass);
-        javaClass = extractJavaAnnotationOverride(javaClass, annotations);
-        List<MappingAnnotation> pureMappings = annotations.stream()
-            .filter(a -> !"@java".equals(a.surface()))
-            .toList();
-        return new UnionDecl(name, variants, javaClass, pureMappings, start.span().through(previous().span()));
+        return new UnionDecl(nameTok.text(), variants, javaClass, mappings, kw.span().through(end));
     }
 
-    private UnionVariantDecl parseUnionVariant() {
-        TplToken disc = expect(Kind.IDENT, "union variant discriminator");
-        expect(Kind.LPAREN, "'('");
-        TypeRef payload = parseTypeRef();
-        TplToken close = expect(Kind.RPAREN, "')'");
-        return new UnionVariantDecl(disc.text(), payload, disc.span().through(close.span()));
+    private List<MappingDecl> parseIndentedMappings() {
+        List<MappingDecl> mappings = new ArrayList<>();
+        if (at(Kind.INDENT)) {
+            advance();
+            while (!at(Kind.DEDENT) && !at(Kind.EOF)) {
+                skipNewlines();
+                if (at(Kind.DEDENT) || at(Kind.EOF)) {
+                    break;
+                }
+                mappings.add(parseMappingLine());
+            }
+            expect(Kind.DEDENT, "end of mapping block");
+        }
+        return mappings;
     }
 
-    private Optional<String> resolveJavaClassClause(Optional<String> javaPackage, String typeName) {
+    private MappingDecl parseMappingLine() {
+        TplToken kw = expectWord("mapping");
+        String surface = parseKebabIdent();
+        expectWord("to");
+        String targetClass = parseDottedIdent();
+        SourceSpan end = previous().span();
+        Optional<String> mapper = Optional.empty();
+        if (current().isWord("via")) {
+            advance();
+            mapper = Optional.of(parseDottedIdent());
+            end = previous().span();
+        }
+        expectLineEnd();
+        return new MappingDecl(surface, targetClass, mapper, kw.span().through(end));
+    }
+
+    private Optional<String> resolveOptionalJavaClass(Optional<String> javaPackage, String typeName) {
         if (current().isWord("from")) {
             advance();
-            String relativeOrFqcn = parseDottedIdent();
-            if (javaPackage.isPresent() && !relativeOrFqcn.startsWith(javaPackage.orElseThrow() + ".")) {
-                return Optional.of(javaPackage.orElseThrow() + "." + relativeOrFqcn);
+            String explicit = parseDottedIdent();
+            if (javaPackage.isPresent() && !explicit.contains(".")) {
+                return Optional.of(javaPackage.orElseThrow() + "." + explicit);
             }
-            return Optional.of(relativeOrFqcn);
+            if (javaPackage.isPresent() && Character.isUpperCase(explicit.charAt(0))) {
+                return Optional.of(javaPackage.orElseThrow() + "." + explicit);
+            }
+            return Optional.of(explicit);
         }
         return javaPackage.map(pkg -> pkg + "." + typeName);
     }
 
-    private List<MappingAnnotation> parseTypeAnnotations(Optional<String> ignored) {
-        List<MappingAnnotation> list = new ArrayList<>();
-        while (at(Kind.AT)) {
-            TplToken atTok = advance();
-            TplToken name = expect(Kind.IDENT, "annotation name (mapping or java)");
-            expect(Kind.LPAREN, "'('");
-            if (name.isWord("java")) {
-                String fqcn = parseDottedIdent();
-                TplToken close = expect(Kind.RPAREN, "')'");
-                list.add(new MappingAnnotation("@java", fqcn, Optional.empty(), atTok.span().through(close.span())));
-            } else if (name.isWord("mapping")) {
-                String surface = parseKebabIdent();
-                expect(Kind.COMMA, "','");
-                String targetClass = parseDottedIdent();
-                Optional<String> mapper = Optional.empty();
-                if (at(Kind.COMMA)) {
-                    advance();
-                    if (current().isWord("via")) {
-                        advance();
-                        expect(Kind.EQUALS, "'='");
-                    }
-                    mapper = Optional.of(parseDottedIdent());
-                }
-                TplToken close = expect(Kind.RPAREN, "')'");
-                list.add(new MappingAnnotation(surface, targetClass, mapper, atTok.span().through(close.span())));
-            } else {
-                throw error(name, "Unsupported type annotation '@" + name.text() + "' (expected @mapping or @java)");
-            }
-        }
-        return list;
+    private TypeRef parseTypeRef(boolean allowStreaming) {
+        return parseTypeRef(allowStreaming, false);
     }
 
-    private Optional<String> extractJavaAnnotationOverride(
-        Optional<String> current,
-        List<MappingAnnotation> annotations
-    ) {
-        Optional<String> result = current;
-        for (MappingAnnotation ann : annotations) {
-            if ("@java".equals(ann.surface())) {
-                result = Optional.of(ann.targetClass());
-            }
-        }
-        return result;
-    }
-
-    private void parseConstraintClauses(Map<String, ValueExpr> constraints) {
-        if (at(Kind.LBRACE)) {
-            constraints.putAll(parseMapBlock().entries());
-            return;
-        }
-        while (true) {
-            String key = expect(Kind.IDENT, "constraint name").text();
-            expect(Kind.EQUALS, "'='");
-            ValueExpr val = parseValueExpr();
-            constraints.put(key, val);
-            if (at(Kind.COMMA) && peekAt(1).kind() == Kind.IDENT && peekAt(2).kind() == Kind.EQUALS) {
-                advance();
-            } else {
-                break;
-            }
-        }
-    }
-
-    private TypeRef parseTypeRef() {
+    private TypeRef parseTypeRef(boolean allowStreaming, boolean insideList) {
         TplToken start = current();
-        if (start.isWord("list") && peekAt(1).kind() == Kind.LT) {
-            advance(); // list
-            advance(); // <
-            if (current().isWord("list") && peekAt(1).kind() == Kind.LT) {
-                throw error(current(), "Nested list<list<...>> is not supported in canonical v3 types");
+        if (at(Kind.LT)) {
+            advance();
+            String protoType = parseDottedIdent();
+            TplToken close = expect(Kind.GT, "'>'");
+            boolean nullable = false;
+            boolean streaming = false;
+            SourceSpan end = close.span();
+            if (at(Kind.QUESTION)) {
+                if (insideList) {
+                    throw error(current(), "Nullable list element types (list<T?>) are not supported");
+                }
+                advance();
+                nullable = true;
+                end = previous().span();
             }
-            TypeRef elem = parseTypeRef();
-            if (elem.repeated()) {
-                throw error(start, "Nested list<list<...>> is not supported in canonical v3 types");
+            if (at(Kind.STAR)) {
+                if (!allowStreaming) {
+                    throw error(current(),
+                        "'*' stream marker is for pipeline stages and headers; use 'list<Type>' for repeated fields");
+                }
+                advance();
+                streaming = true;
+                end = previous().span();
             }
-            if (elem.nullable()) {
-                throw new TplDiagnosticException(
-                    elem.span(),
-                    "Nullable list element type '" + elem.name()
-                        + "?' is not supported in canonical v3 repeated fields");
+            return new TypeRef(protoType, true, false, Optional.empty(), Optional.empty(), nullable, streaming, start.span().through(end));
+        }
+
+        TplToken nameTok = expect(Kind.IDENT, "type name");
+        if (nameTok.isWord("list") && at(Kind.LT)) {
+            if (insideList) {
+                throw error(nameTok, "Nested repeated list<list<...>> types are not supported");
             }
-            expect(Kind.GT, "'>'");
+            if (allowStreaming) {
+                throw error(nameTok, "'list<T>' is a repeated record field type; use 'T*' for streaming pipeline stages");
+            }
+            advance();
+            TypeRef elem = parseTypeRef(false, true);
+            TplToken close = expect(Kind.GT, "'>'");
+            SourceSpan end = close.span();
             Optional<Integer> min = Optional.empty();
             Optional<Integer> max = Optional.empty();
             if (at(Kind.LBRACKET)) {
                 advance();
-                int first = parseInt("collection range bound");
-                if (at(Kind.DOTDOT)) {
-                    advance();
-                    min = first == 0 ? Optional.empty() : Optional.of(first);
-                    if (!at(Kind.RBRACKET)) {
-                        max = Optional.of(parseInt("collection maxItems bound"));
-                    }
-                } else {
-                    max = Optional.of(first);
+                if (!at(Kind.DOTDOT)) {
+                    TplToken minTok = expect(Kind.INT, "minimum list size");
+                    min = Optional.of(parseNonNegativeInt(minTok, "minItems"));
                 }
-                expect(Kind.RBRACKET, "']'");
+                expect(Kind.DOTDOT, "'..'");
+                if (!at(Kind.RBRACKET)) {
+                    TplToken maxTok = expect(Kind.INT, "maximum list size");
+                    max = Optional.of(parseNonNegativeInt(maxTok, "maxItems"));
+                }
+                TplToken closeB = expect(Kind.RBRACKET, "']'");
+                end = closeB.span();
             }
-            return new TypeRef(
-                elem.name(), elem.protocolContribution(), true, min, max, false,
-                start.span().through(previous().span()));
+            return new TypeRef(elem.name(), elem.protocolContribution(), true, min, max, elem.nullable(), false, start.span().through(end));
         }
-        if (at(Kind.LT)) {
-            advance();
-            String protoType = parseDottedIdent();
-            expect(Kind.GT, "'>'");
-            boolean nullable = false;
-            if (at(Kind.QUESTION)) {
-                advance();
-                nullable = true;
-            }
-            return new TypeRef(
-                protoType, true, false, Optional.empty(), Optional.empty(), nullable,
-                start.span().through(previous().span()));
-        }
-        String name = expect(Kind.IDENT, "type name").text();
+
+        String name = nameTok.text();
+        SourceSpan end = nameTok.span();
         boolean nullable = false;
+        boolean streaming = false;
         if (at(Kind.QUESTION)) {
+            if (insideList) {
+                throw error(current(), "Nullable list element types (list<T?>) are not supported");
+            }
             advance();
             nullable = true;
+            end = previous().span();
         }
-        return new TypeRef(
-            name, false, false, Optional.empty(), Optional.empty(), nullable,
-            start.span().through(previous().span()));
+        if (at(Kind.STAR)) {
+            if (!allowStreaming) {
+                throw error(current(),
+                    "'*' stream marker is for pipeline stages and headers; use 'list<Type>' for repeated record fields");
+            }
+            advance();
+            streaming = true;
+            end = previous().span();
+        }
+        return new TypeRef(name, false, false, Optional.empty(), Optional.empty(), nullable, streaming, start.span().through(end));
     }
 
     private PipelineDecl parsePipelineDecl() {
-        TplToken start = expectWord("pipeline");
-        String name = parseKebabIdent();
+        TplToken kw = expectWord("pipeline");
+        expectWord("of");
+        TypeRef outputType = parseTypeRef(true);
         expect(Kind.COLON, "':'");
-        TypeRef inputType = parseTypeRef();
-        expect(Kind.ARROW, "'->'");
-        TypeRef outputType = parseTypeRef();
-        expect(Kind.LBRACE, "'{'");
+        String name = parseKebabIdent();
+        List<PluginRef> ingressPlugins = parseInlinePlugins();
+        expectLineEnd();
+
+        expect(Kind.INDENT, "indented pipeline body under 'pipeline of " + outputType.name() + ": " + name + "'");
 
         Optional<PipelineBoundary> inputBoundary = Optional.empty();
-        if (current().isWord("from")) {
-            inputBoundary = Optional.of(parsePipelineBoundary("from"));
-        }
-
-        FlowChain flow = parseFlowChain();
-
         Optional<PipelineBoundary> outputBoundary = Optional.empty();
-        if (current().isWord("to")) {
-            outputBoundary = Optional.of(parsePipelineBoundary("to"));
-        }
+        List<Stage> stages = new ArrayList<>();
+        SourceSpan flowStart = current().span();
+        SourceSpan flowEnd = flowStart;
 
-        TplToken close = expect(Kind.RBRACE, "'}'");
+        while (!at(Kind.DEDENT) && !at(Kind.EOF)) {
+            skipNewlines();
+            if (at(Kind.DEDENT) || at(Kind.EOF)) {
+                break;
+            }
+            if (current().isWord("from") && stages.isEmpty() && inputBoundary.isEmpty()) {
+                inputBoundary = Optional.of(parseInputBoundaryLine());
+                continue;
+            }
+            if (current().isWord("to")) {
+                if (outputBoundary.isPresent()) {
+                    throw error(current(), "Duplicate 'to' output boundary in pipeline '" + name + "'");
+                }
+                outputBoundary = Optional.of(parseOutputBoundaryLine());
+                skipNewlines();
+                if (!at(Kind.DEDENT) && !at(Kind.EOF)) {
+                    throw error(current(), "'to' output boundary must be the final declaration in pipeline '" + name + "'");
+                }
+                break;
+            }
+            Stage stage = parseStage();
+            if (stages.isEmpty()) {
+                flowStart = stage.span();
+            }
+            stages.add(stage);
+            flowEnd = stage.span();
+        }
+        expect(Kind.DEDENT, "end of pipeline '" + name + "'");
+
+        if (stages.isEmpty()) {
+            throw new TplDiagnosticException(kw.span(), "Pipeline '" + name + "' must declare at least one stage");
+        }
+        SourceSpan end = outputBoundary.map(PipelineBoundary::span).orElse(flowEnd);
         return new PipelineDecl(
-            name, inputType, outputType, inputBoundary, outputBoundary, flow,
-            start.span().through(close.span()));
+            name,
+            outputType,
+            ingressPlugins,
+            inputBoundary,
+            outputBoundary,
+            new FlowChain(stages, flowStart.through(flowEnd)),
+            kw.span().through(end));
     }
 
-    private PipelineBoundary parsePipelineBoundary(String keyword) {
-        TplToken start = expectWord(keyword);
-        String kind = "object";
-        String target;
-        Map<String, ValueExpr> options = new LinkedHashMap<>();
-        if (current().isWord("subscription") || current().isWord("checkpoint")) {
-            TplToken kindTok = advance();
-            kind = kindTok.text();
-            if ("from".equals(keyword) && "checkpoint".equals(kind)) {
-                throw error(kindTok,
-                    "Input boundary 'from' cannot use 'checkpoint(...)'; use 'from subscription(...)' on inputs and 'to checkpoint(...)' on outputs");
-            }
-            if ("to".equals(keyword) && "subscription".equals(kind)) {
-                throw error(kindTok,
-                    "Output boundary 'to' cannot use 'subscription(...)'; use 'to checkpoint(...)' on outputs and 'from subscription(...)' on inputs");
-            }
-            expect(Kind.LPAREN, "'('");
-            target = at(Kind.STRING) ? advance().text() : parseKebabIdent();
-            expect(Kind.RPAREN, "')'");
-        } else {
-            target = parseDottedKebabIdent();
-            if (target.startsWith("source.")) {
-                target = target.substring("source.".length());
-            } else if (target.startsWith("publish.")) {
-                target = target.substring("publish.".length());
-            }
+    private PipelineBoundary parseInputBoundaryLine() {
+        TplToken kw = expectWord("from");
+        if (current().isWord("checkpoint")) {
+            throw error(current(), "'checkpoint' is an output boundary; use 'from subscription ...' for input");
         }
+        if (current().isWord("subscription")) {
+            advance();
+            String pub = at(Kind.STRING) ? advance().text() : parseKebabIdent();
+            Optional<String> mapper = Optional.empty();
+            Optional<String> javaType = Optional.empty();
+            Map<String, ValueExpr> options = new LinkedHashMap<>();
+            SourceSpan end = previous().span();
+            while (!at(Kind.NEWLINE) && !at(Kind.DEDENT) && !at(Kind.EOF)) {
+                if (current().isWord("via")) {
+                    advance();
+                    mapper = Optional.of(parseDottedIdent());
+                    end = previous().span();
+                } else if (current().isWord("as")) {
+                    advance();
+                    javaType = Optional.of(parseDottedIdent());
+                    end = previous().span();
+                } else if (at(Kind.LPAREN)) {
+                    MapVal params = parseParamMap();
+                    options.putAll(params.entries());
+                    end = params.span();
+                } else {
+                    throw error(current(), "Unexpected token '" + current().text() + "' in 'from subscription' boundary");
+                }
+            }
+            expectLineEnd();
+            return new PipelineBoundary("subscription", pub, mapper, javaType, options, kw.span().through(end));
+        }
+        String target = parseKebabIdent();
         Optional<String> mapper = Optional.empty();
         Optional<String> javaType = Optional.empty();
-        while (current().isWord("via") || current().isWord("as") || at(Kind.LBRACE)) {
+        Map<String, ValueExpr> options = new LinkedHashMap<>();
+        SourceSpan end = previous().span();
+        while (!at(Kind.NEWLINE) && !at(Kind.DEDENT) && !at(Kind.EOF)) {
             if (current().isWord("via")) {
                 advance();
                 mapper = Optional.of(parseDottedIdent());
+                end = previous().span();
             } else if (current().isWord("as")) {
                 advance();
                 javaType = Optional.of(parseDottedIdent());
-            } else if (at(Kind.LBRACE)) {
-                options.putAll(parseMapBlock().entries());
+                end = previous().span();
+            } else if (at(Kind.LPAREN)) {
+                MapVal params = parseParamMap();
+                options.putAll(params.entries());
+                end = params.span();
+            } else {
+                throw error(current(), "Unexpected token '" + current().text() + "' in 'from' boundary");
             }
         }
-        return new PipelineBoundary(kind, target, mapper, javaType, options,
-            start.span().through(previous().span()));
+        expectLineEnd();
+        return new PipelineBoundary("object", target, mapper, javaType, options, kw.span().through(end));
     }
 
-    private FlowChain parseFlowChain() {
-        SourceSpan startSpan = current().span();
-        List<Stage> stages = new ArrayList<>();
-        while (at(Kind.DOT)) {
-            stages.add(parseStage());
+    private PipelineBoundary parseOutputBoundaryLine() {
+        TplToken kw = expectWord("to");
+        if (current().isWord("subscription")) {
+            throw error(current(), "'subscription' is an input boundary; use 'to checkpoint ...' for output");
         }
-        SourceSpan endSpan = stages.isEmpty() ? startSpan : stages.get(stages.size() - 1).span();
-        return new FlowChain(stages, startSpan.through(endSpan));
+        if (current().isWord("checkpoint")) {
+            advance();
+            String pub = at(Kind.STRING) ? advance().text() : parseKebabIdent();
+            Optional<String> mapper = Optional.empty();
+            Optional<String> javaType = Optional.empty();
+            Map<String, ValueExpr> options = new LinkedHashMap<>();
+            SourceSpan end = previous().span();
+            while (!at(Kind.NEWLINE) && !at(Kind.DEDENT) && !at(Kind.EOF)) {
+                if (current().isWord("via")) {
+                    advance();
+                    mapper = Optional.of(parseDottedIdent());
+                    end = previous().span();
+                } else if (current().isWord("as")) {
+                    advance();
+                    javaType = Optional.of(parseDottedIdent());
+                    end = previous().span();
+                } else if (at(Kind.LPAREN)) {
+                    MapVal params = parseParamMap();
+                    options.putAll(params.entries());
+                    end = params.span();
+                } else {
+                    throw error(current(), "Unexpected token '" + current().text() + "' in 'to checkpoint' boundary");
+                }
+            }
+            expectLineEnd();
+            return new PipelineBoundary("checkpoint", pub, mapper, javaType, options, kw.span().through(end));
+        }
+        String target = parseKebabIdent();
+        Optional<String> mapper = Optional.empty();
+        Optional<String> javaType = Optional.empty();
+        Map<String, ValueExpr> options = new LinkedHashMap<>();
+        SourceSpan end = previous().span();
+        while (!at(Kind.NEWLINE) && !at(Kind.DEDENT) && !at(Kind.EOF)) {
+            if (current().isWord("via")) {
+                advance();
+                mapper = Optional.of(parseDottedIdent());
+                end = previous().span();
+            } else if (current().isWord("as")) {
+                advance();
+                javaType = Optional.of(parseDottedIdent());
+                end = previous().span();
+            } else if (at(Kind.LPAREN)) {
+                MapVal params = parseParamMap();
+                options.putAll(params.entries());
+                end = params.span();
+            } else {
+                throw error(current(), "Unexpected token '" + current().text() + "' in 'to' boundary");
+            }
+        }
+        expectLineEnd();
+        return new PipelineBoundary("object", target, mapper, javaType, options, kw.span().through(end));
     }
 
     private Stage parseStage() {
-        TplToken dot = expect(Kind.DOT, "'.'");
-        TplToken verbTok = expect(Kind.IDENT, "pipeline stage combinator");
-        if (verbTok.isWord("match")) {
-            return parseMatchStage(dot.span());
+        TplToken head = current();
+        if (head.isWord("match")) {
+            return parseMatchStage();
         }
-        StepVerb verb = parseStepVerb(verbTok);
-        expect(Kind.LPAREN, "'('");
+        return parseStepStage();
+    }
 
-        Optional<String> target = Optional.empty();
+    private StepStage parseStepStage() {
+        TplToken verbTok = expect(Kind.IDENT, "step verb");
+        if (verbTok.isWord("from")) {
+            throw error(verbTok, "'from' input boundary must appear at the start of a pipeline");
+        }
+        if (verbTok.isWord("to")) {
+            throw error(verbTok, "'to' output boundary must appear at the end of a pipeline");
+        }
+        if (verbTok.isWord("before") || verbTok.isWord("after")) {
+            throw error(verbTok,
+                "'before'/'after' modifiers are not supported in .tpl; use 'and <plugin>' on the step "
+                    + "(or 'pipeline of <Type>: <name> and <plugin>' for ingress)");
+        }
+        StepKind kind;
+        if (verbTok.isWord("query")) {
+            kind = StepKind.QUERY;
+        } else if (verbTok.isWord("command")) {
+            kind = StepKind.COMMAND;
+        } else if (verbTok.isWord("pipeline")) {
+            kind = StepKind.PIPELINE;
+        } else if (verbTok.isWord("dynamic")) {
+            kind = StepKind.DYNAMIC;
+        } else {
+            kind = StepKind.STEP;
+        }
+
+        TypeRef inputType = parseTypeRef(true);
+        SourceSpan end = inputType.span();
+
+        Optional<String> usingTarget = Optional.empty();
         Optional<String> connectorName = Optional.empty();
         Optional<String> operationName = Optional.empty();
         Optional<Integer> operationVersion = Optional.empty();
-        Map<String, ValueExpr> namedArgs = new LinkedHashMap<>();
-
-        if (!at(Kind.RPAREN)) {
-            if (verb == StepVerb.QUERY || verb == StepVerb.QUERY_STREAM || verb == StepVerb.COMMAND) {
-                ConnectorOpParsed op = parseConnectorOperationArgs();
-                connectorName = op.connector();
-                operationName = op.operation();
-                operationVersion = op.version();
-                namedArgs.putAll(op.namedArgs());
-            } else if (verb == StepVerb.DYNAMIC) {
-                parseNamedArgList(namedArgs);
-            } else if (verb == StepVerb.RECURSE) {
-                if (!at(Kind.RPAREN)) {
-                    parseNamedArgList(namedArgs);
-                }
-            } else if (verb == StepVerb.CALL) {
-                if (!isNamedArgAhead()) {
-                    StringBuilder ref = new StringBuilder(parseDottedKebabIdent());
-                    if (at(Kind.SLASH)) {
-                        advance();
-                        ref.append('/').append(parseDottedKebabIdent());
-                    }
-                    target = Optional.of(ref.toString());
-                    if (at(Kind.COMMA)) {
-                        advance();
-                        parseNamedArgList(namedArgs);
-                    }
-                } else {
-                    parseNamedArgList(namedArgs);
-                }
-            } else {
-                // map / tap / flatMap / reduce / stream
-                if (!isNamedArgAhead()) {
-                    target = Optional.of(parseDottedIdent());
-                    if (at(Kind.COMMA)) {
-                        advance();
-                        parseNamedArgList(namedArgs);
-                    }
-                } else {
-                    parseNamedArgList(namedArgs);
-                }
-            }
-        }
-        expect(Kind.RPAREN, "')'");
-
-        Optional<TypeRef> explicitOutputType = Optional.empty();
-        if (at(Kind.ARROW)) {
-            advance();
-            explicitOutputType = Optional.of(parseTypeRef());
-        }
-
+        Optional<String> viaMapper = Optional.empty();
+        List<PluginRef> plugins = new ArrayList<>();
+        Map<String, ValueExpr> params = new LinkedHashMap<>();
         List<StepModifier> modifiers = new ArrayList<>();
         Optional<String> explicitName = Optional.empty();
+        boolean terminal = false;
 
-        while (true) {
-            if (current().isWord("as")) {
+        // Parse inline clauses on the step line in clean, flexible order
+        while (!at(Kind.NEWLINE) && !at(Kind.DEDENT) && !at(Kind.EOF)) {
+            TplToken tok = current();
+            if (tok.isWord("using")) {
+                if (usingTarget.isPresent() || connectorName.isPresent() || operationName.isPresent()) {
+                    throw error(tok, "Duplicate 'using' clause on step '" + verbTok.text() + "'");
+                }
+                advance();
+                if (kind == StepKind.QUERY || kind == StepKind.COMMAND) {
+                    ParsedOperationTarget op = parseOperationTarget(kind == StepKind.COMMAND);
+                    connectorName = op.connectorName();
+                    operationName = op.operationName();
+                    operationVersion = op.version();
+                    end = op.span();
+                } else if (kind == StepKind.DYNAMIC && at(Kind.STRING)) {
+                    TplToken str = advance();
+                    usingTarget = Optional.of(str.text());
+                    end = str.span();
+                } else {
+                    String target = parseDottedKebabIdent();
+                    usingTarget = Optional.of(target);
+                    end = previous().span();
+                }
+            } else if (tok.isWord("via")) {
+                if (viaMapper.isPresent()) {
+                    throw error(tok, "Duplicate 'via' mapper clause on step '" + verbTok.text() + "'");
+                }
+                advance();
+                viaMapper = Optional.of(parseDottedIdent());
+                end = previous().span();
+            } else if (tok.isWord("and")) {
+                plugins.addAll(parseInlinePlugins());
+                end = previous().span();
+            } else if (at(Kind.LPAREN)) {
+                MapVal parsedParams = parseParamMap();
+                for (var e : parsedParams.entries().entrySet()) {
+                    if (params.putIfAbsent(e.getKey(), e.getValue()) != null) {
+                        throw new TplDiagnosticException(e.getValue().span(),
+                            "Duplicate parameter '" + e.getKey() + "' on step '" + verbTok.text() + "'");
+                    }
+                }
+                end = parsedParams.span();
+            } else if (tok.isWord("as")) {
+                if (explicitName.isPresent()) {
+                    throw error(tok, "Duplicate 'as' display name on step '" + verbTok.text() + "'");
+                }
                 advance();
                 TplToken nameStr = expect(Kind.STRING, "step display name string");
-                if (explicitName.isPresent()) {
-                    throw error(nameStr, "Duplicate 'as' step name on stage");
-                }
                 explicitName = Optional.of(nameStr.text());
-            } else if (at(Kind.DOT) && isModifierAhead()) {
-                modifiers.add(parseStepModifier());
+                end = nameStr.span();
+            } else if (tok.isWord("terminal")) {
+                advance();
+                terminal = true;
+                end = tok.span();
+            } else if (tok.isWord("before") || tok.isWord("after")) {
+                throw error(tok,
+                    "'before'/'after' modifiers are not supported in .tpl; use 'and <plugin>' on the step "
+                        + "(or 'pipeline of <Type>: <name> and <plugin>' for ingress)");
             } else {
-                break;
+                throw error(tok, "Unexpected token '" + tok.text() + "' on step '" + verbTok.text()
+                    + "' (expected using, via, and, (...), as \"...\", or terminal)");
             }
+        }
+        expectLineEnd();
+
+        // Parse optional indented modifier block under this step (await, via, and, as, terminal)
+        if (at(Kind.INDENT)) {
+            advance();
+            while (!at(Kind.DEDENT) && !at(Kind.EOF)) {
+                skipNewlines();
+                if (at(Kind.DEDENT) || at(Kind.EOF)) {
+                    break;
+                }
+                TplToken modTok = current();
+                if (modTok.isWord("await")) {
+                    AwaitModifier aw = parseAwaitModifier();
+                    modifiers.add(aw);
+                    end = aw.span();
+                } else if (modTok.isWord("and")) {
+                    plugins.addAll(parseInlinePlugins());
+                    end = previous().span();
+                    expectLineEnd();
+                } else if (modTok.isWord("via")) {
+                    if (viaMapper.isPresent()) {
+                        throw error(modTok, "Duplicate 'via' mapper clause on step '" + verbTok.text() + "'");
+                    }
+                    advance();
+                    viaMapper = Optional.of(parseDottedIdent());
+                    end = previous().span();
+                    expectLineEnd();
+                } else if (modTok.isWord("as")) {
+                    if (explicitName.isPresent()) {
+                        throw error(modTok, "Duplicate 'as' display name on step '" + verbTok.text() + "'");
+                    }
+                    advance();
+                    TplToken nameStr = expect(Kind.STRING, "step display name string");
+                    explicitName = Optional.of(nameStr.text());
+                    end = nameStr.span();
+                    expectLineEnd();
+                } else if (modTok.isWord("terminal")) {
+                    advance();
+                    terminal = true;
+                    end = modTok.span();
+                    expectLineEnd();
+                } else if (modTok.isWord("before") || modTok.isWord("after")) {
+                    throw error(modTok,
+                        "'before'/'after' modifiers are not supported in .tpl; use 'and <plugin>' on the step "
+                            + "(or 'pipeline of <Type>: <name> and <plugin>' for ingress)");
+                } else {
+                    throw error(modTok, "Unexpected indented modifier '" + modTok.text()
+                        + "' under step '" + verbTok.text() + "' (expected await, and, via, as, or terminal)");
+                }
+            }
+            expect(Kind.DEDENT, "end of step modifiers");
         }
 
         return new StepStage(
-            verb, target, connectorName, operationName, operationVersion, namedArgs,
-            explicitOutputType, modifiers, explicitName,
-            dot.span().through(previous().span()));
+            kind,
+            verbTok.text(),
+            Optional.of(inputType),
+            usingTarget,
+            connectorName,
+            operationName,
+            operationVersion,
+            viaMapper,
+            plugins,
+            params,
+            modifiers,
+            explicitName,
+            terminal,
+            verbTok.span().through(end));
     }
 
-    private record ConnectorOpParsed(
-        Optional<String> connector,
-        Optional<String> operation,
+    private record ParsedOperationTarget(
+        Optional<String> connectorName,
+        Optional<String> operationName,
         Optional<Integer> version,
-        Map<String, ValueExpr> namedArgs
+        SourceSpan span
     ) {
     }
 
-    private ConnectorOpParsed parseConnectorOperationArgs() {
-        Optional<String> connector = Optional.empty();
-        Optional<String> operation = Optional.empty();
+    private ParsedOperationTarget parseOperationTarget(boolean allowBareCommand) {
+        SourceSpan start = current().span();
+        String ref = parseDottedKebabIdent();
+        SourceSpan end = previous().span();
         Optional<Integer> version = Optional.empty();
-        Map<String, ValueExpr> namedArgs = new LinkedHashMap<>();
-
-        if (!isNamedArgAhead()) {
-            String first = parseKebabIdent();
-            if (at(Kind.DOT)) {
-                advance();
-                String op = parseDottedKebabIdent();
-                connector = Optional.of(first);
-                operation = Optional.of(op);
-            } else {
-                // Single identifier e.g. archiveInvoice (native command shorthand)
-                operation = Optional.of(first);
-            }
-            if (at(Kind.AT)) {
-                advance();
-                version = Optional.of(parseInt("operation version"));
-            }
-            if (at(Kind.COMMA)) {
-                advance();
-                parseNamedArgList(namedArgs);
-            }
-        } else {
-            parseNamedArgList(namedArgs);
+        if (at(Kind.AT)) {
+            advance();
+            TplToken verTok = expect(Kind.INT, "operation version integer");
+            version = Optional.of(parsePositiveInt(verTok, "operation version"));
+            end = verTok.span();
         }
-        return new ConnectorOpParsed(connector, operation, version, namedArgs);
-    }
-
-    private boolean isNamedArgAhead() {
-        if (at(Kind.IDENT) || at(Kind.STRING)) {
-            Kind next = peekAt(1).kind();
-            return next == Kind.EQUALS || next == Kind.COLON;
+        int firstDot = ref.indexOf('.');
+        if (firstDot > 0 && firstDot < ref.length() - 1) {
+            String connector = ref.substring(0, firstDot);
+            String operation = ref.substring(firstDot + 1);
+            return new ParsedOperationTarget(Optional.of(connector), Optional.of(operation), version, start.through(end));
         }
-        return false;
-    }
-
-    private void parseNamedArgList(Map<String, ValueExpr> out) {
-        while (!at(Kind.RPAREN) && !at(Kind.EOF)) {
-            String key = at(Kind.STRING) ? advance().text() : expect(Kind.IDENT, "argument name").text();
-            if (at(Kind.EQUALS) || at(Kind.COLON)) {
-                advance();
-            } else {
-                throw error(current(), "Expected '=' or ':' after argument '" + key + "'");
-            }
-            ValueExpr value = parseValueExpr();
-            out.put(key, value);
-            if (at(Kind.COMMA)) {
-                advance();
-            } else {
-                break;
-            }
+        if (allowBareCommand && version.isEmpty()) {
+            return new ParsedOperationTarget(Optional.empty(), Optional.of(ref), Optional.empty(), start.through(end));
         }
+        throw new TplDiagnosticException(start.through(end),
+            "Expected '<connector>.<operation>[@version]' after 'using', got '" + ref + "'");
     }
 
-    private StepVerb parseStepVerb(TplToken token) {
-        return switch (token.text()) {
-            case "map" -> StepVerb.MAP;
-            case "tap" -> StepVerb.TAP;
-            case "flatMap", "expand" -> StepVerb.FLAT_MAP;
-            case "reduce", "collect" -> StepVerb.REDUCE;
-            case "stream" -> StepVerb.STREAM;
-            case "query" -> StepVerb.QUERY;
-            case "queryStream" -> StepVerb.QUERY_STREAM;
-            case "command" -> StepVerb.COMMAND;
-            case "dynamic" -> StepVerb.DYNAMIC;
-            case "call" -> StepVerb.CALL;
-            case "recurse" -> StepVerb.RECURSE;
-            default -> throw error(token, "Unknown pipeline stage combinator '." + token.text()
-                + "' (expected map, tap, flatMap, reduce, stream, query, queryStream, command, dynamic, call, recurse, or match)");
-        };
-    }
-
-    private boolean isModifierAhead() {
-        TplToken next = peekAt(1);
-        if (next.kind() != Kind.IDENT) {
-            return false;
+    private AwaitModifier parseAwaitModifier() {
+        TplToken kw = expectWord("await");
+        Optional<TypeRef> immediateType = Optional.empty();
+        SourceSpan end = kw.span();
+        if (!at(Kind.LPAREN) && !at(Kind.NEWLINE) && !at(Kind.DEDENT) && !at(Kind.EOF)) {
+            TypeRef imm = parseTypeRef(false);
+            immediateType = Optional.of(imm);
+            end = imm.span();
         }
-        return switch (next.text()) {
-            case "capture", "await", "after", "before", "inboundMapper", "outboundMapper", "terminal" -> true;
-            default -> false;
-        };
+        Map<String, ValueExpr> params = new LinkedHashMap<>();
+        if (at(Kind.LPAREN)) {
+            MapVal parsed = parseParamMap();
+            params.putAll(parsed.entries());
+            end = parsed.span();
+        }
+        expectLineEnd();
+        return new AwaitModifier(immediateType, params, kw.span().through(end));
     }
 
-    private StepModifier parseStepModifier() {
-        TplToken dot = expect(Kind.DOT, "'.'");
-        TplToken mod = expect(Kind.IDENT, "step modifier");
-        return switch (mod.text()) {
-            case "capture" -> {
-                expect(Kind.LPAREN, "'('");
-                List<String> fields = new ArrayList<>();
-                while (!at(Kind.RPAREN) && !at(Kind.EOF)) {
-                    fields.add(parseDottedIdent());
-                    if (at(Kind.COMMA)) {
-                        advance();
-                    } else {
-                        break;
-                    }
-                }
-                TplToken close = expect(Kind.RPAREN, "')'");
-                yield new CaptureModifier(fields, dot.span().through(close.span()));
-            }
-            case "await" -> {
-                expect(Kind.LPAREN, "'('");
-                Map<String, ValueExpr> args = new LinkedHashMap<>();
-                if (!at(Kind.RPAREN)) {
-                    parseNamedArgList(args);
-                }
-                TplToken close = expect(Kind.RPAREN, "')'");
-                yield new AwaitModifier(args, dot.span().through(close.span()));
-            }
-            case "after", "before" -> {
-                boolean before = mod.isWord("before");
-                expect(Kind.LPAREN, "'('");
-                String aspectName = parseKebabIdent();
-                TplToken close = expect(Kind.RPAREN, "')'");
-                yield new AspectModifier(before, aspectName, dot.span().through(close.span()));
-            }
-            case "inboundMapper", "outboundMapper" -> {
-                boolean inbound = mod.isWord("inboundMapper");
-                expect(Kind.LPAREN, "'('");
-                String mapperRef = parseDottedIdent();
-                TplToken close = expect(Kind.RPAREN, "')'");
-                yield new MapperModifier(inbound, mapperRef, dot.span().through(close.span()));
-            }
-            case "terminal" -> new TerminalModifier(dot.span().through(mod.span()));
-            default -> throw error(mod, "Unknown step modifier '." + mod.text() + "'");
-        };
+    private List<PluginRef> parseInlinePlugins() {
+        List<PluginRef> plugins = new ArrayList<>();
+        while (current().isWord("and")) {
+            TplToken andTok = advance();
+            String pluginName = parseKebabIdent();
+            plugins.add(new PluginRef(pluginName, andTok.span().through(previous().span())));
+        }
+        return plugins;
     }
 
-    private MatchStage parseMatchStage(SourceSpan startSpan) {
+    private MatchStage parseMatchStage() {
+        TplToken kw = expectWord("match");
         if (matchDepth >= MAX_MATCH_DEPTH) {
-            throw new TplDiagnosticException(startSpan,
-                "Nested .match exceeds maximum supported depth (" + MAX_MATCH_DEPTH + ")");
+            throw new TplDiagnosticException(kw.span(),
+                "Nested match exceeds maximum supported depth (" + MAX_MATCH_DEPTH + ")");
         }
         matchDepth++;
         try {
-            Optional<String> explicitTargetUnion = Optional.empty();
-            if (at(Kind.ARROW)) {
+            TypeRef matchType = parseTypeRef(true);
+            Optional<TypeRef> targetUnion = Optional.empty();
+            if (current().isWord("to")) {
                 advance();
-                explicitTargetUnion = Optional.of(parseDottedIdent());
+                targetUnion = Optional.of(parseTypeRef(true));
             }
-            expect(Kind.LBRACE, "'{'");
+            expectLineEnd();
+            expect(Kind.INDENT, "indented match arms under 'match " + matchType.name() + "'");
             List<MatchArm> arms = new ArrayList<>();
-            while (!at(Kind.RBRACE) && !at(Kind.EOF)) {
-                arms.add(parseMatchArm());
-                if (at(Kind.COMMA) || at(Kind.SEMICOLON)) {
-                    advance();
+            SourceSpan end = matchType.span();
+            while (!at(Kind.DEDENT) && !at(Kind.EOF)) {
+                skipNewlines();
+                if (at(Kind.DEDENT) || at(Kind.EOF)) {
+                    break;
                 }
+                MatchArm arm = parseMatchArm();
+                arms.add(arm);
+                end = arm.span();
             }
-            TplToken close = expect(Kind.RBRACE, "'}'");
-            if (at(Kind.ARROW)) {
-                if (explicitTargetUnion.isPresent()) {
-                    throw error(current(), "Duplicate target union annotation on .match");
-                }
-                advance();
-                explicitTargetUnion = Optional.of(parseDottedIdent());
-            }
+            expect(Kind.DEDENT, "end of match block");
             if (arms.isEmpty()) {
-                throw new TplDiagnosticException(startSpan.through(close.span()), ".match block must declare at least one arm");
+                throw new TplDiagnosticException(kw.span(), "match block must declare at least one arm");
             }
-            return new MatchStage(explicitTargetUnion, arms, startSpan.through(previous().span()));
+            return new MatchStage(matchType, targetUnion, arms, kw.span().through(end));
         } finally {
             matchDepth--;
         }
@@ -867,261 +1104,352 @@ public final class TplParser {
 
     private MatchArm parseMatchArm() {
         TplToken variant = expect(Kind.IDENT, "union variant name");
-        Optional<String> binding = Optional.empty();
-        if (at(Kind.LPAREN)) {
+        Optional<TypeRef> explicitArmOut = Optional.empty();
+        if (current().isWord("of")) {
             advance();
-            binding = Optional.of(expect(Kind.IDENT, "variant binding variable").text());
-            expect(Kind.RPAREN, "')'");
+            explicitArmOut = Optional.of(parseTypeRef(true));
         }
-        expect(Kind.FAT_ARROW, "'=>'");
-        ArmBody body = parseArmBody(binding);
-        return new MatchArm(variant.text(), binding, body, variant.span().through(body.span()));
+        expect(Kind.COLON, "':'");
+
+        ArmBody body;
+        if (at(Kind.NEWLINE)) {
+            advance();
+            expect(Kind.INDENT, "indented body for match arm '" + variant.text() + "'");
+            body = parseIndentedArmBody(variant.text(), explicitArmOut);
+            expect(Kind.DEDENT, "end of match arm '" + variant.text() + "'");
+        } else {
+            body = parseInlineArmBody(variant.text(), explicitArmOut);
+        }
+        return new MatchArm(variant.text(), explicitArmOut, body, variant.span().through(body.span()));
     }
 
-    private ArmBody parseArmBody(Optional<String> binding) {
+    private ArmBody parseInlineArmBody(String variantName, Optional<TypeRef> explicitArmOut) {
         TplToken tok = current();
         if (tok.isWord("bypass")) {
+            if (explicitArmOut.isPresent()) {
+                throw error(tok, "Match arm '" + variantName + "' cannot combine 'of <Type>' with 'bypass'");
+            }
             advance();
+            expectLineEnd();
             return new BypassArm(tok.span());
         }
         if (tok.isWord("terminal")) {
             advance();
-            if (at(Kind.LPAREN)) {
+            expectLineEnd();
+            if (at(Kind.INDENT)) {
                 advance();
-                if (at(Kind.DOT)) {
-                    FlowChain flow = parseFlowChain();
-                    TplToken close = expect(Kind.RPAREN, "')'");
-                    return new TerminalArm(Optional.of(flow), tok.span().through(close.span()));
-                }
-                // terminal(a) pass-through
-                if (at(Kind.IDENT)) {
-                    TplToken identTok = advance();
-                    if (binding.isEmpty() || !identTok.text().equals(binding.orElseThrow())) {
-                        throw error(identTok,
-                            binding.isPresent()
-                                ? "Unknown binding '" + identTok.text() + "' in terminal(...); expected '"
-                                    + binding.orElseThrow() + "'"
-                                : "Unexpected identifier '" + identTok.text()
-                                    + "' in terminal(...); arm declares no binding");
+                List<Stage> stages = new ArrayList<>();
+                SourceSpan start = current().span();
+                SourceSpan end = start;
+                while (!at(Kind.DEDENT) && !at(Kind.EOF)) {
+                    skipNewlines();
+                    if (at(Kind.DEDENT) || at(Kind.EOF)) {
+                        break;
                     }
+                    Stage s = parseStage();
+                    stages.add(s);
+                    end = s.span();
                 }
-                TplToken close = expect(Kind.RPAREN, "')'");
-                return new TerminalArm(Optional.empty(), tok.span().through(close.span()));
+                expect(Kind.DEDENT, "end of terminal match arm '" + variantName + "'");
+                if (stages.isEmpty()) {
+                    throw error(tok, "Terminal match arm '" + variantName + "' must not have an empty indented block");
+                }
+                FlowChain flow = new FlowChain(stages, start.through(end));
+                return new TerminalArm(Optional.of(flow), tok.span().through(end));
+            }
+            if (explicitArmOut.isPresent()) {
+                throw error(tok, "Match arm '" + variantName + "' cannot combine 'of <Type>' with bare 'terminal'");
             }
             return new TerminalArm(Optional.empty(), tok.span());
         }
-        if (at(Kind.DOT)) {
-            FlowChain flow = parseFlowChain();
-            return new FlowArm(flow, flow.span());
+        Stage single = parseStage();
+        FlowChain flow = new FlowChain(List.of(single), single.span());
+        if (isExplicitlyTerminalFlow(flow)) {
+            return new TerminalArm(Optional.of(flow), flow.span());
         }
-        if (at(Kind.IDENT) && binding.isPresent() && tok.text().equals(binding.orElseThrow())) {
-            advance();
+        return new FlowArm(flow, flow.span());
+    }
+
+    private ArmBody parseIndentedArmBody(String variantName, Optional<TypeRef> explicitArmOut) {
+        skipNewlines();
+        if (current().isWord("bypass") && (peekAt(1).kind() == Kind.NEWLINE || peekAt(1).kind() == Kind.DEDENT)) {
+            if (explicitArmOut.isPresent()) {
+                throw error(current(), "Match arm '" + variantName + "' cannot combine 'of <Type>' with 'bypass'");
+            }
+            TplToken tok = advance();
+            expectLineEnd();
+            skipNewlines();
+            if (!at(Kind.DEDENT) && !at(Kind.EOF)) {
+                throw error(current(), "Unexpected stage after 'bypass' in match arm '" + variantName + "'");
+            }
             return new BypassArm(tok.span());
         }
-        throw error(tok, "Expected match arm body ('.stage...', 'bypass', '"
-            + binding.orElse("<binding>") + "', or 'terminal(...)')");
+        if (current().isWord("terminal") && (peekAt(1).kind() == Kind.NEWLINE || peekAt(1).kind() == Kind.DEDENT)) {
+            if (explicitArmOut.isPresent()) {
+                throw error(current(), "Match arm '" + variantName + "' cannot combine 'of <Type>' with bare 'terminal'");
+            }
+            TplToken tok = advance();
+            expectLineEnd();
+            skipNewlines();
+            if (!at(Kind.DEDENT) && !at(Kind.EOF)) {
+                throw error(current(), "Unexpected stage after 'terminal' in match arm '" + variantName + "'");
+            }
+            return new TerminalArm(Optional.empty(), tok.span());
+        }
+
+        List<Stage> stages = new ArrayList<>();
+        SourceSpan start = current().span();
+        SourceSpan end = start;
+        while (!at(Kind.DEDENT) && !at(Kind.EOF)) {
+            skipNewlines();
+            if (at(Kind.DEDENT) || at(Kind.EOF)) {
+                break;
+            }
+            Stage s = parseStage();
+            stages.add(s);
+            end = s.span();
+        }
+        if (stages.isEmpty()) {
+            throw new TplDiagnosticException(start, "Match arm '" + variantName + "' must not be empty");
+        }
+        FlowChain flow = new FlowChain(stages, start.through(end));
+        if (isExplicitlyTerminalFlow(flow)) {
+            return new TerminalArm(Optional.of(flow), flow.span());
+        }
+        return new FlowArm(flow, flow.span());
     }
 
-    private ValueExpr parseValueExpr() {
-        ValueExpr left = parsePrimaryValue();
-        if (at(Kind.PIPE_GT)) {
-            advance();
-            ValueExpr right = parsePrimaryValue();
-            return new PipeVal(left, right, left.span().through(right.span()));
+    private static boolean isExplicitlyTerminalFlow(FlowChain flow) {
+        if (flow.stages().isEmpty()) {
+            return false;
         }
-        return left;
+        Stage last = flow.stages().get(flow.stages().size() - 1);
+        return last instanceof StepStage s && s.terminal();
     }
 
-    private ValueExpr parsePrimaryValue() {
-        TplToken tok = current();
-        if (at(Kind.STRING)) {
-            advance();
-            return new StringVal(tok.text(), tok.span());
-        }
-        if (at(Kind.DURATION)) {
-            advance();
-            return new DurationVal(tok.text(), tok.span());
-        }
-        if (at(Kind.INT)) {
-            advance();
-            return new IntVal(parseLongLiteral(tok.text(), tok.span()), tok.span());
-        }
-        if (at(Kind.DECIMAL)) {
-            advance();
-            return new DecimalVal(tok.text(), tok.span());
-        }
-        if (at(Kind.MINUS)) {
-            advance();
-            TplToken num = current();
-            if (at(Kind.INT)) {
-                advance();
-                SourceSpan fullSpan = tok.span().through(num.span());
-                return new IntVal(parseLongLiteral("-" + num.text(), fullSpan), fullSpan);
-            }
-            if (at(Kind.DECIMAL)) {
-                advance();
-                return new DecimalVal("-" + num.text(), tok.span().through(num.span()));
-            }
-            throw error(num, "Expected number after '-'");
-        }
-        if (at(Kind.LBRACKET)) {
-            return parseListVal();
-        }
-        if (at(Kind.LBRACE)) {
-            return parseMapBlock();
-        }
-        if (tok.isWord("true") || tok.isWord("false")) {
-            advance();
-            return new BoolVal(tok.isWord("true"), tok.span());
-        }
-        if (tok.isWord("include") && peekAt(1).kind() == Kind.LPAREN) {
-            advance();
-            advance(); // '('
-            TplToken path = expect(Kind.STRING, "relative asset path string inside include(...)");
-            TplToken close = expect(Kind.RPAREN, "')'");
-            return new IncludeVal(path.text(), tok.span().through(close.span()));
-        }
-        if (at(Kind.IDENT)) {
-            String ident = parseDottedKebabIdent();
-            if (at(Kind.LPAREN)) {
-                TplToken open = advance();
-                enterValueNesting(open);
-                try {
-                    List<ValueExpr> positional = new ArrayList<>();
-                    Map<String, ValueExpr> named = new LinkedHashMap<>();
-                    while (!at(Kind.RPAREN) && !at(Kind.EOF)) {
-                        if (isNamedArgAhead()) {
-                            String key = at(Kind.STRING) ? advance().text() : expect(Kind.IDENT, "argument name").text();
-                            advance(); // '=' or ':'
-                            named.put(key, parseValueExpr());
-                        } else {
-                            positional.add(parseValueExpr());
-                        }
-                        if (at(Kind.COMMA)) {
-                            advance();
-                        } else {
-                            break;
-                        }
-                    }
-                    TplToken close = expect(Kind.RPAREN, "')'");
-                    return new CallVal(ident, positional, named, tok.span().through(close.span()));
-                } finally {
-                    valueDepth--;
-                }
-            }
-            return new IdentVal(ident, tok.span().through(previous().span()));
-        }
-        throw error(tok, "Expected value expression, got '" + tok.text() + "'");
-    }
-
-    private ListVal parseListVal() {
-        TplToken open = expect(Kind.LBRACKET, "'['");
-        enterValueNesting(open);
+    private MapVal parseParamMap() {
+        enterValueDepth();
         try {
-            List<ValueExpr> items = new ArrayList<>();
-            while (!at(Kind.RBRACKET) && !at(Kind.EOF)) {
-                items.add(parseValueExpr());
+            TplToken open = expect(Kind.LPAREN, "'('");
+            Map<String, ValueExpr> entries = new LinkedHashMap<>();
+            while (!at(Kind.RPAREN) && !at(Kind.EOF)) {
+                TplToken keyTok = at(Kind.STRING) ? advance() : expect(Kind.IDENT, "parameter name");
+                String key = keyTok.text();
+                expect(Kind.EQUALS, "'='");
+                ValueExpr value = parseValueExpr();
+                if (entries.putIfAbsent(key, value) != null) {
+                    throw new TplDiagnosticException(keyTok.span(), "Duplicate parameter '" + key + "'");
+                }
                 if (at(Kind.COMMA)) {
                     advance();
                 } else {
                     break;
                 }
             }
-            TplToken close = expect(Kind.RBRACKET, "']'");
-            return new ListVal(items, open.span().through(close.span()));
-        } finally {
-            valueDepth--;
-        }
-    }
-
-    private MapVal parseMapBlock() {
-        TplToken open = expect(Kind.LBRACE, "'{'");
-        enterValueNesting(open);
-        try {
-            Map<String, ValueExpr> entries = new LinkedHashMap<>();
-            while (!at(Kind.RBRACE) && !at(Kind.EOF)) {
-                String key;
-                if (at(Kind.STRING)) {
-                    key = advance().text();
-                } else {
-                    key = parseDottedKebabIdent();
-                }
-                if (at(Kind.EQUALS) || at(Kind.COLON)) {
-                    advance();
-                } else {
-                    throw error(current(), "Expected '=' or ':' after key '" + key + "'");
-                }
-                ValueExpr value = parseValueExpr();
-                entries.put(key, value);
-                if (at(Kind.COMMA) || at(Kind.SEMICOLON)) {
-                    advance();
-                }
-            }
-            TplToken close = expect(Kind.RBRACE, "'}'");
+            TplToken close = expect(Kind.RPAREN, "')'");
             return new MapVal(entries, open.span().through(close.span()));
         } finally {
             valueDepth--;
         }
     }
 
-    private void enterValueNesting(TplToken tok) {
-        if (valueDepth >= MAX_VALUE_DEPTH) {
-            throw error(tok, "Value nesting exceeds maximum supported depth (" + MAX_VALUE_DEPTH + ")");
+    private ValueExpr parseValueExpr() {
+        enterValueDepth();
+        try {
+            ValueExpr left = parsePrimaryValue();
+            if (left instanceof IdentVal id && current().isWord("via")) {
+                advance();
+                String projector = parseDottedIdent();
+                return new CompletionVal(id.value(), projector, left.span().through(previous().span()));
+            }
+            return left;
+        } finally {
+            valueDepth--;
         }
-        valueDepth++;
     }
 
-    private static long parseLongLiteral(String text, SourceSpan span) {
-        try {
-            return Long.parseLong(text);
-        } catch (NumberFormatException e) {
-            throw new TplDiagnosticException(span, "Integer literal out of 64-bit signed range: '" + text + "'", e);
+    private ValueExpr parsePrimaryValue() {
+        TplToken tok = current();
+        return switch (tok.kind()) {
+            case STRING -> {
+                advance();
+                yield new StringVal(tok.text(), tok.span());
+            }
+            case DURATION -> {
+                advance();
+                yield new DurationVal(tok.text(), tok.span());
+            }
+            case INT -> {
+                advance();
+                yield new IntVal(parseLong(tok, false), tok.span());
+            }
+            case DECIMAL -> {
+                advance();
+                yield new DecimalVal(tok.text(), tok.span());
+            }
+            case MINUS -> {
+                advance();
+                TplToken num = current();
+                if (num.kind() == Kind.INT) {
+                    advance();
+                    yield new IntVal(parseLong(num, true), tok.span().through(num.span()));
+                }
+                if (num.kind() == Kind.DECIMAL) {
+                    advance();
+                    yield new DecimalVal("-" + num.text(), tok.span().through(num.span()));
+                }
+                throw error(num, "Expected number after '-'");
+            }
+            case LBRACKET -> parseListVal();
+            case LPAREN -> parseParamMap();
+            case IDENT -> parseIdentOrCallValue();
+            default -> throw error(tok, "Unexpected value token '" + tok.text() + "'");
+        };
+    }
+
+    private ListVal parseListVal() {
+        TplToken open = expect(Kind.LBRACKET, "'['");
+        List<ValueExpr> items = new ArrayList<>();
+        while (!at(Kind.RBRACKET) && !at(Kind.EOF)) {
+            items.add(parseValueExpr());
+            if (at(Kind.COMMA)) {
+                advance();
+            } else {
+                break;
+            }
         }
+        TplToken close = expect(Kind.RBRACKET, "']'");
+        return new ListVal(items, open.span().through(close.span()));
+    }
+
+    private ValueExpr parseIdentOrCallValue() {
+        TplToken first = current();
+        if (first.isWord("true") || first.isWord("false")) {
+            advance();
+            return new BoolVal(first.isWord("true"), first.span());
+        }
+        if (first.isWord("include") && peekAt(1).kind() == Kind.LPAREN) {
+            advance();
+            expect(Kind.LPAREN, "'('");
+            TplToken pathTok = expect(Kind.STRING, "relative asset path string inside include(...)");
+            TplToken close = expect(Kind.RPAREN, "')'");
+            return new IncludeVal(pathTok.text(), first.span().through(close.span()));
+        }
+        String ident = parseDottedKebabIdent();
+        SourceSpan end = previous().span();
+        if (at(Kind.LPAREN)) {
+            advance();
+            List<ValueExpr> positional = new ArrayList<>();
+            Map<String, ValueExpr> named = new LinkedHashMap<>();
+            while (!at(Kind.RPAREN) && !at(Kind.EOF)) {
+                if ((at(Kind.IDENT) || at(Kind.STRING)) && peekAt(1).kind() == Kind.EQUALS) {
+                    TplToken keyTok = advance();
+                    advance(); // '='
+                    ValueExpr val = parseValueExpr();
+                    if (named.putIfAbsent(keyTok.text(), val) != null) {
+                        throw new TplDiagnosticException(keyTok.span(), "Duplicate parameter '" + keyTok.text() + "'");
+                    }
+                } else {
+                    positional.add(parseValueExpr());
+                }
+                if (at(Kind.COMMA)) {
+                    advance();
+                } else {
+                    break;
+                }
+            }
+            TplToken close = expect(Kind.RPAREN, "')'");
+            return new CallVal(ident, positional, named, first.span().through(close.span()));
+        }
+        return new IdentVal(ident, first.span().through(end));
     }
 
     private String parseDottedIdent() {
-        TplToken first = expect(Kind.IDENT, "identifier");
-        StringBuilder sb = new StringBuilder(first.text());
-        TplToken prev = first;
-        while (at(Kind.DOT) && current().immediatelyFollows(prev)
-            && peekAt(1).kind() == Kind.IDENT && peekAt(1).immediatelyFollows(current())) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(expect(Kind.IDENT, "identifier").text());
+        while (at(Kind.DOT) && peekAt(1).kind() == Kind.IDENT) {
             advance();
-            prev = advance();
-            sb.append('.').append(prev.text());
+            sb.append('.').append(advance().text());
         }
         return sb.toString();
     }
 
     private String parseKebabIdent() {
-        TplToken first = expect(Kind.IDENT, "identifier");
-        StringBuilder sb = new StringBuilder(first.text());
-        TplToken prev = first;
-        while (at(Kind.MINUS) && current().immediatelyFollows(prev)
+        StringBuilder sb = new StringBuilder();
+        sb.append(expect(Kind.IDENT, "identifier").text());
+        while (at(Kind.MINUS) && current().immediatelyFollows(previous())
             && peekAt(1).kind() == Kind.IDENT && peekAt(1).immediatelyFollows(current())) {
-            advance(); // '-'
-            prev = advance();
-            sb.append('-').append(prev.text());
+            advance();
+            sb.append('-').append(advance().text());
         }
         return sb.toString();
     }
 
     private String parseDottedKebabIdent() {
-        StringBuilder sb = new StringBuilder(parseKebabIdent());
-        while (at(Kind.DOT) && current().immediatelyFollows(previous())
-            && peekAt(1).kind() == Kind.IDENT && peekAt(1).immediatelyFollows(current())) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(parseKebabIdent());
+        while (at(Kind.DOT) && peekAt(1).kind() == Kind.IDENT) {
             advance();
             sb.append('.').append(parseKebabIdent());
         }
         return sb.toString();
     }
 
-    private int parseInt(String description) {
-        TplToken tok = expect(Kind.INT, description);
+    private int parsePositiveInt(TplToken tok, String label) {
         try {
-            return Integer.parseInt(tok.text());
+            int value = Integer.parseInt(tok.text());
+            if (value < 1) {
+                throw error(tok, label + " must be >= 1");
+            }
+            return value;
         } catch (NumberFormatException e) {
-            throw error(tok, "Invalid integer for " + description + ": '" + tok.text() + "'");
+            throw error(tok, label + " out of 32-bit integer range: " + tok.text());
         }
+    }
+
+    private int parseNonNegativeInt(TplToken tok, String label) {
+        try {
+            int value = Integer.parseInt(tok.text());
+            if (value < 0) {
+                throw error(tok, label + " must be >= 0");
+            }
+            return value;
+        } catch (NumberFormatException e) {
+            throw error(tok, label + " out of 32-bit integer range: " + tok.text());
+        }
+    }
+
+    private long parseLong(TplToken tok, boolean negate) {
+        String raw = negate ? "-" + tok.text() : tok.text();
+        try {
+            return Long.parseLong(raw);
+        } catch (NumberFormatException e) {
+            throw error(tok, "Integer literal out of 64-bit signed range: " + raw);
+        }
+    }
+
+    private void enterValueDepth() {
+        if (valueDepth >= MAX_VALUE_DEPTH) {
+            throw error(current(), "Nested value expression exceeds maximum depth (" + MAX_VALUE_DEPTH + ")");
+        }
+        valueDepth++;
+    }
+
+    private void skipNewlines() {
+        while (at(Kind.NEWLINE)) {
+            advance();
+        }
+    }
+
+    private void expectLineEnd() {
+        if (at(Kind.NEWLINE)) {
+            advance();
+            return;
+        }
+        if (at(Kind.DEDENT) || at(Kind.EOF)) {
+            return;
+        }
+        throw error(current(), "Expected end of line, found '" + current().text() + "'");
     }
 
     private TplToken current() {
@@ -1133,8 +1461,8 @@ public final class TplParser {
     }
 
     private TplToken peekAt(int offset) {
-        int idx = Math.min(pos + offset, tokens.size() - 1);
-        return tokens.get(idx);
+        int idx = pos + offset;
+        return idx < tokens.size() ? tokens.get(idx) : tokens.get(tokens.size() - 1);
     }
 
     private boolean at(Kind kind) {
@@ -1142,7 +1470,7 @@ public final class TplParser {
     }
 
     private TplToken advance() {
-        TplToken tok = current();
+        TplToken tok = tokens.get(pos);
         if (pos < tokens.size() - 1) {
             pos++;
         }
@@ -1150,22 +1478,24 @@ public final class TplParser {
     }
 
     private TplToken expect(Kind kind, String expected) {
-        TplToken tok = current();
-        if (tok.kind() != kind) {
-            throw error(tok, "Expected " + expected + " but found '" + tok.text() + "'");
+        if (at(kind)) {
+            return advance();
         }
-        return advance();
+        throw error(current(), "Expected " + expected + ", found '" + current().text() + "'");
     }
 
-    private TplToken expectWord(String word) {
-        TplToken tok = current();
-        if (!tok.isWord(word)) {
-            throw error(tok, "Expected '" + word + "' but found '" + tok.text() + "'");
+    private TplToken expectWord(String keyword) {
+        if (current().isWord(keyword)) {
+            return advance();
         }
-        return advance();
+        throw error(current(), "Expected '" + keyword + "', found '" + current().text() + "'");
     }
 
-    private TplDiagnosticException error(TplToken token, String message) {
-        return new TplDiagnosticException(token.span(), message);
+    private TplDiagnosticException error(TplToken tok, String message) {
+        return new TplDiagnosticException(tok.span(), message);
+    }
+
+    private TplDiagnosticException error(SourceSpan span, String message) {
+        return new TplDiagnosticException(span, message);
     }
 }

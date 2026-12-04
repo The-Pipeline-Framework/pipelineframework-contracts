@@ -46,7 +46,7 @@ public final class TplAst {
         List<ConnectorDecl> connectors,
         List<BoundaryDecl> sources,
         List<BoundaryDecl> publishes,
-        List<AspectDecl> aspects,
+        List<PluginDecl> plugins,
         List<BlockUseDecl> blockUses,
         List<TypeDecl> types,
         List<PipelineDecl> pipelines
@@ -61,7 +61,7 @@ public final class TplAst {
             connectors = List.copyOf(connectors);
             sources = List.copyOf(sources);
             publishes = List.copyOf(publishes);
-            aspects = List.copyOf(aspects);
+            plugins = List.copyOf(plugins);
             blockUses = List.copyOf(blockUses);
             types = List.copyOf(types);
             pipelines = List.copyOf(pipelines);
@@ -85,7 +85,7 @@ public final class TplAst {
     public record JavaImportDecl(String packageOrClass, boolean wildcard, SourceSpan span) {
     }
 
-    /** Connector binding declaration: {@code connector github = github.publicpulls@1 { ... }}. */
+    /** Connector binding declaration: {@code connector github = github.publicpulls@1 (...)}. */
     public record ConnectorDecl(
         String name,
         String provider,
@@ -111,19 +111,19 @@ public final class TplAst {
         }
     }
 
-    /** Aspect declaration: {@code aspect persistence = fqcn { ... }}. */
-    public record AspectDecl(
+    /** Plugin declaration: {@code plugin persist = org.pipelineframework.plugin.persistence.PersistenceService (...)}. */
+    public record PluginDecl(
         String name,
         String implementationClass,
         Map<String, ValueExpr> config,
         SourceSpan span
     ) {
-        public AspectDecl {
+        public PluginDecl {
             config = Collections.unmodifiableMap(new LinkedHashMap<>(config));
         }
     }
 
-    /** Packaged block binding: {@code use block ns/name as alias bind { ... }}. */
+    /** Packaged block binding: {@code use block ns/name as alias} with indented {@code bind ...} lines. */
     public record BlockUseDecl(
         String qualifiedId,
         Optional<String> alias,
@@ -135,7 +135,7 @@ public final class TplAst {
         }
     }
 
-    /** Canonical type reference inside a field, alias, wrapper, or union variant. */
+    /** Canonical type reference inside a field, alias, wrapper, union variant, or pipeline flow. */
     public record TypeRef(
         String name,
         boolean protocolContribution,
@@ -143,8 +143,20 @@ public final class TplAst {
         Optional<Integer> minItems,
         Optional<Integer> maxItems,
         boolean nullable,
+        boolean streaming,
         SourceSpan span
     ) {
+        public TypeRef(
+            String name,
+            boolean protocolContribution,
+            boolean repeated,
+            Optional<Integer> minItems,
+            Optional<Integer> maxItems,
+            boolean nullable,
+            SourceSpan span
+        ) {
+            this(name, protocolContribution, repeated, minItems, maxItems, nullable, false, span);
+        }
     }
 
     /** Record field declaration. */
@@ -160,8 +172,8 @@ public final class TplAst {
         }
     }
 
-    /** External representation mapping annotation: {@code @mapping(persistence, Entity, via = Mapper)}. */
-    public record MappingAnnotation(
+    /** External representation mapping clause: {@code mapping persistence to Entity via Mapper}. */
+    public record MappingDecl(
         String surface,
         String targetClass,
         Optional<String> mapperClass,
@@ -180,7 +192,7 @@ public final class TplAst {
         String name,
         List<FieldDecl> fields,
         Optional<String> javaClass,
-        List<MappingAnnotation> mappings,
+        List<MappingDecl> mappings,
         SourceSpan span
     ) implements TypeDecl {
         public RecordDecl {
@@ -194,7 +206,7 @@ public final class TplAst {
         TypeRef wrappedType,
         Map<String, ValueExpr> constraints,
         Optional<String> javaClass,
-        List<MappingAnnotation> mappings,
+        List<MappingDecl> mappings,
         SourceSpan span
     ) implements TypeDecl {
         public WrapDecl {
@@ -222,25 +234,16 @@ public final class TplAst {
         String name,
         List<UnionVariantDecl> variants,
         Optional<String> javaClass,
-        List<MappingAnnotation> mappings,
+        List<MappingDecl> mappings,
         SourceSpan span
     ) implements TypeDecl {
         public UnionDecl {
             variants = List.copyOf(variants);
             mappings = mappings == null ? List.of() : List.copyOf(mappings);
         }
-
-        public UnionDecl(
-            String name,
-            List<UnionVariantDecl> variants,
-            Optional<String> javaClass,
-            SourceSpan span
-        ) {
-            this(name, variants, javaClass, List.of(), span);
-        }
     }
 
-    /** Physical input or output boundary attached to {@code pipeline main}. */
+    /** Physical input or output boundary attached to a root pipeline. */
     public record PipelineBoundary(
         String kind,
         String target,
@@ -254,19 +257,29 @@ public final class TplAst {
         }
     }
 
-    /** Pipeline definition ({@code main} for root, any other name for nested/block definitions). */
+    /**
+     * Pipeline definition ({@code pipeline of <OutputType>[*]: <name> [and <plugin>]*}).
+     * The pipeline's input type is inferred from the first stage of {@code flow}.
+     */
     public record PipelineDecl(
         String name,
-        TypeRef inputType,
         TypeRef outputType,
+        List<PluginRef> ingressPlugins,
         Optional<PipelineBoundary> inputBoundary,
         Optional<PipelineBoundary> outputBoundary,
         FlowChain flow,
         SourceSpan span
     ) {
+        public PipelineDecl {
+            ingressPlugins = List.copyOf(ingressPlugins);
+        }
     }
 
-    /** Ordered sequence of chained {@code .} stages. */
+    /** Plugin attachment reference: {@code and persist}. */
+    public record PluginRef(String pluginName, SourceSpan span) {
+    }
+
+    /** Ordered sequence of stages. */
     public record FlowChain(List<Stage> stages, SourceSpan span) {
         public FlowChain {
             stages = List.copyOf(stages);
@@ -275,58 +288,66 @@ public final class TplAst {
 
     /** Stage inside a {@link FlowChain}. */
     public sealed interface Stage permits StepStage, MatchStage {
+        Optional<TypeRef> inputType();
         SourceSpan span();
     }
 
-    /** Mutiny-style step verbs supported in Slice 1. */
-    public enum StepVerb {
-        MAP,
-        TAP,
-        FLAT_MAP,
-        REDUCE,
-        STREAM,
+    /** Semantic stage kind for a {@link StepStage}. */
+    public enum StepKind {
+        STEP,
         QUERY,
-        QUERY_STREAM,
         COMMAND,
-        DYNAMIC,
-        CALL,
-        RECURSE
+        PIPELINE,
+        DYNAMIC
     }
 
-    /** Single authored operation, connector call, nested pipeline call, or self-recursion stage. */
+    /**
+     * Single pipeline step in {@code <verb> <InputType>[*] [using <target>] [via <mapper>] [and <plugin>]* [(params)]} form.
+     */
     public record StepStage(
-        StepVerb verb,
-        Optional<String> target,
+        StepKind kind,
+        String verb,
+        Optional<TypeRef> inputType,
+        Optional<String> usingTarget,
         Optional<String> connectorName,
         Optional<String> operationName,
         Optional<Integer> operationVersion,
-        Map<String, ValueExpr> namedArgs,
-        Optional<TypeRef> explicitOutputType,
+        Optional<String> viaMapper,
+        List<PluginRef> plugins,
+        Map<String, ValueExpr> params,
         List<StepModifier> modifiers,
         Optional<String> explicitName,
+        boolean terminal,
         SourceSpan span
     ) implements Stage {
         public StepStage {
-            namedArgs = Collections.unmodifiableMap(new LinkedHashMap<>(namedArgs));
+            plugins = List.copyOf(plugins);
+            params = Collections.unmodifiableMap(new LinkedHashMap<>(params));
             modifiers = List.copyOf(modifiers);
         }
     }
 
-    /** Exhaustive structural union match stage. */
+    /** Exhaustive structural union match stage: {@code match <UnionType>[*] [to <TargetUnion>[*]]}. */
     public record MatchStage(
-        Optional<String> explicitTargetUnion,
+        TypeRef matchType,
+        Optional<TypeRef> explicitTargetUnion,
         List<MatchArm> arms,
         SourceSpan span
     ) implements Stage {
         public MatchStage {
             arms = List.copyOf(arms);
         }
+
+        @Override
+        public Optional<TypeRef> inputType() {
+            return Optional.of(matchType);
+        }
     }
 
-    /** Single arm inside a {@link MatchStage}. */
+    /** Single arm inside a {@link MatchStage}: {@code variant [of OutputType]: ...}. */
     public record MatchArm(
         String variantName,
-        Optional<String> bindingName,
+        Optional<TypeRef> explicitOutputType,
         ArmBody body,
         SourceSpan span
     ) {
@@ -346,37 +367,26 @@ public final class TplAst {
     public record TerminalArm(Optional<FlowChain> flow, SourceSpan span) implements ArmBody {
     }
 
-    /** Postfix modifier attached to a {@link StepStage}. */
-    public sealed interface StepModifier
-        permits CaptureModifier, AwaitModifier, AspectModifier, MapperModifier, TerminalModifier {
+    /** Modifier attached to a {@link StepStage}. */
+    public sealed interface StepModifier permits AwaitModifier {
         SourceSpan span();
     }
 
-    public record CaptureModifier(List<String> keyFields, SourceSpan span) implements StepModifier {
-        public CaptureModifier {
-            keyFields = List.copyOf(keyFields);
-        }
-    }
-
-    public record AwaitModifier(Map<String, ValueExpr> args, SourceSpan span) implements StepModifier {
+    /** Await modifier: {@code await <ImmediateType> (timeout = 30m, ...)}. */
+    public record AwaitModifier(
+        Optional<TypeRef> immediateType,
+        Map<String, ValueExpr> params,
+        SourceSpan span
+    ) implements StepModifier {
         public AwaitModifier {
-            args = Collections.unmodifiableMap(new LinkedHashMap<>(args));
+            params = Collections.unmodifiableMap(new LinkedHashMap<>(params));
         }
     }
 
-    public record AspectModifier(boolean before, String aspectName, SourceSpan span) implements StepModifier {
-    }
-
-    public record MapperModifier(boolean inbound, String mapperRef, SourceSpan span) implements StepModifier {
-    }
-
-    public record TerminalModifier(SourceSpan span) implements StepModifier {
-    }
-
-    /** Structured configuration and argument literal values. */
+    /** Structured configuration and parameter literal values. */
     public sealed interface ValueExpr
         permits StringVal, IncludeVal, BoolVal, IntVal, DecimalVal, DurationVal,
-                IdentVal, ListVal, MapVal, CallVal, PipeVal {
+                IdentVal, ListVal, MapVal, CallVal, CompletionVal {
         SourceSpan span();
     }
 
@@ -425,6 +435,11 @@ public final class TplAst {
         }
     }
 
-    public record PipeVal(ValueExpr left, ValueExpr right, SourceSpan span) implements ValueExpr {
+    /** Await completion value: {@code WorkflowRunObservation via ActionsCompletionProjector}. */
+    public record CompletionVal(
+        String payloadType,
+        String projectorRef,
+        SourceSpan span
+    ) implements ValueExpr {
     }
 }
