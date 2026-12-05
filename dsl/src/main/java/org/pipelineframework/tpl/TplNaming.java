@@ -165,6 +165,9 @@ public final class TplNaming {
         candidates.add(verbOnlyServiceClassName(verb));
         if (!isProcess) {
             candidates.add(pascalVerb + "Service");
+            candidates.add(pascalVerb.endsWith(inSimple) ? pascalVerb + "Step" : pascalVerb + inSimple + "Step");
+            candidates.add(pascalVerb.endsWith(outSimple) ? pascalVerb + "Step" : pascalVerb + outSimple + "Step");
+            candidates.add(pascalVerb + "Step");
             candidates.add(pascalVerb.endsWith(inSimple) ? pascalVerb : pascalVerb + inSimple);
             candidates.add(pascalVerb.endsWith(outSimple) ? pascalVerb : pascalVerb + outSimple);
             candidates.add(pascalVerb);
@@ -287,6 +290,9 @@ public final class TplNaming {
             changed = false;
             if (result.endsWith("Service") && result.length() > "Service".length()) {
                 result = result.substring(0, result.length() - "Service".length());
+                changed = true;
+            } else if (result.endsWith("Step") && result.length() > "Step".length()) {
+                result = result.substring(0, result.length() - "Step".length());
                 changed = true;
             } else if (result.endsWith("Reactive") && result.length() > "Reactive".length()) {
                 result = result.substring(0, result.length() - "Reactive".length());
