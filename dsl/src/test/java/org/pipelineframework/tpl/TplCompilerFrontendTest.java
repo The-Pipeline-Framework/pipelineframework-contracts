@@ -1165,4 +1165,79 @@ class TplCompilerFrontendTest {
         assertEquals("com.acme.clean.service.ProcessFinalizePaymentOutputService", steps.get(4).get("service"));
         assertEquals("Finalize Payment Output", steps.get(4).get("name"));
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void supportsConvergingMultiEntryUnionsPluginMetadataAndStepSuffixResolution() {
+        String tpl = """
+            module com.acme.dag
+            app "Converging DAG" via local on compute
+
+            plugin persist-before = org.pipelineframework.plugin.persistence.PersistenceService (
+              position = BEFORE_STEP,
+              order = -100,
+              enabledTargets = [LOCAL_CLIENT_STEP]
+            )
+            plugin review-persistence = org.pipelineframework.plugin.persistence.PersistenceService (
+              scope = GLOBAL,
+              targetTypes = [ReviewReady]
+            )
+
+            java com.acme.dag.step
+              bind PrepareInvoiceAnalysisStep
+              bind DecideInvoiceApprovalStep
+              bind FinalizeDeliveryStep
+
+            java com.acme.dag.domain
+              record InvoiceFiles
+                id: uuid
+              record ReviewReady
+                id: uuid
+              record NotifyAttempt
+                id: uuid
+              record DeliveryResult
+                id: uuid
+              union InvoiceEntry
+                invoice: InvoiceFiles
+                review: ReviewReady
+                notification: NotifyAttempt
+
+            pipeline of DeliveryResult: main
+              match InvoiceEntry
+                invoice:
+                  prepareInvoiceAnalysis InvoiceFiles and persist-before
+                review:
+                  bypass
+                notification:
+                  bypass
+              decideInvoiceApproval ReviewReady and persist-before
+              finalizeDelivery NotifyAttempt terminal
+            """;
+        TplCompilationResult res = TplCompilerFrontend.compileString("dag.tpl", tpl);
+        Map<String, Object> doc = res.document();
+        List<Map<String, Object>> steps = (List<Map<String, Object>>) doc.get("steps");
+        assertEquals(3, steps.size());
+        assertEquals("Prepare Invoice Analysis", steps.get(0).get("name"));
+        assertEquals("com.acme.dag.step.PrepareInvoiceAnalysisStep", steps.get(0).get("service"));
+        assertEquals("InvoiceEntry", steps.get(0).get("input"));
+        assertEquals(List.of("InvoiceFiles"), steps.get(0).get("accepts"));
+        assertEquals("ReviewReady", steps.get(0).get("output"));
+
+        assertEquals("Decide Invoice Approval", steps.get(1).get("name"));
+        assertEquals("ReviewReady", steps.get(1).get("input"));
+        assertEquals("NotifyAttempt", steps.get(1).get("output"));
+
+        assertEquals("Finalize Delivery", steps.get(2).get("name"));
+        assertEquals("NotifyAttempt", steps.get(2).get("input"));
+        assertEquals("DeliveryResult", steps.get(2).get("output"));
+
+        Map<String, Object> aspects = (Map<String, Object>) doc.get("aspects");
+        Map<String, Object> persistBefore = (Map<String, Object>) aspects.get("persist-before");
+        assertEquals("STEPS", persistBefore.get("scope"));
+        assertEquals("BEFORE_STEP", persistBefore.get("position"));
+        assertEquals(-100, persistBefore.get("order"));
+        Map<String, Object> reviewPersist = (Map<String, Object>) aspects.get("review-persistence");
+        assertEquals("GLOBAL", reviewPersist.get("scope"));
+        assertEquals(List.of("ReviewReady"), ((Map<String, Object>) reviewPersist.get("config")).get("targetTypes"));
+    }
 }
