@@ -71,6 +71,12 @@ public final class TplV3Lowerer {
         "duplicatePolicy", "policy", "capture", "await", "inboundMapper", "outboundMapper", "terminal",
         "streaming", "sideEffect");
 
+    private static final Set<String> RESERVED_FIELD_STRUCTURAL_KEYS = Set.of(
+        "name", "type", "repeated", "presence", "nullability", "number", "optional", "reserved");
+
+    private static final Set<String> RESERVED_WRAP_STRUCTURAL_KEYS = Set.of(
+        "fields", "wraps", "alias", "variants", "mappings", "java", "number", "optional", "reserved");
+
     private final ResolvedProgram program;
     private final Map<String, TypeDecl> typesByName = new LinkedHashMap<>();
     private final Map<String, String> protocolTypeAliases = new LinkedHashMap<>();
@@ -560,16 +566,35 @@ public final class TplV3Lowerer {
                     }
                 }
                 case WrapDecl w -> {
+                    rejectNonSingularTypeRef(w.wrappedType(),
+                        "Wrapper '" + w.name() + "'",
+                        "v3 wrappers only support singular non-nullable scalar types (declare collection or nullability modifiers on a record field)");
                     entry.put("wraps", renderTypeRefName(w.wrappedType()));
-                    w.constraints().forEach((k, v) -> entry.put(k, lowerValue(v)));
+                    for (var constraint : w.constraints().entrySet()) {
+                        String key = constraint.getKey();
+                        if (RESERVED_WRAP_STRUCTURAL_KEYS.contains(key)) {
+                            throw new TplDiagnosticException(constraint.getValue().span(),
+                                "Constraint '" + key + "' on wrapper '" + w.name()
+                                    + "' cannot override structural property '" + key + "'");
+                        }
+                        entry.put(key, lowerValue(constraint.getValue()));
+                    }
                     if (!w.mappings().isEmpty()) {
                         entry.put("mappings", lowerMappings(w.mappings(), fallbackPkg));
                     }
                 }
-                case AliasDecl a -> entry.put("alias", renderTypeRefName(a.targetType()));
+                case AliasDecl a -> {
+                    rejectNonSingularTypeRef(a.targetType(),
+                        "Alias '" + a.name() + "'",
+                        "v3 aliases only support singular non-nullable types (use a repeated record field for collections)");
+                    entry.put("alias", renderTypeRefName(a.targetType()));
+                }
                 case UnionDecl u -> {
                     Map<String, Object> variants = new LinkedHashMap<>();
                     for (UnionVariantDecl v : u.variants()) {
+                        rejectNonSingularTypeRef(v.payloadType(),
+                            "Union '" + u.name() + "' variant '" + v.discriminator() + "'",
+                            "v3 union variants only support singular non-nullable named types (wrap repeated payloads in a record)");
                         if (variants.putIfAbsent(v.discriminator(), renderTypeRefName(v.payloadType())) != null) {
                             throw new TplDiagnosticException(v.span(),
                                 "Duplicate union variant discriminator '" + v.discriminator()
@@ -585,6 +610,21 @@ public final class TplV3Lowerer {
             out.put(decl.name(), entry);
         }
         return out;
+    }
+
+    private static void rejectNonSingularTypeRef(TypeRef ref, String ownerLabel, String guidance) {
+        if (ref.repeated()) {
+            throw new TplDiagnosticException(ref.span(),
+                ownerLabel + " cannot use repeated type 'list<...>'; " + guidance);
+        }
+        if (ref.nullable()) {
+            throw new TplDiagnosticException(ref.span(),
+                ownerLabel + " cannot use nullable type '?'; " + guidance);
+        }
+        if (ref.streaming()) {
+            throw new TplDiagnosticException(ref.span(),
+                ownerLabel + " cannot use streaming type '*'; " + guidance);
+        }
     }
 
     private Object lowerField(FieldDecl field) {
@@ -620,7 +660,15 @@ public final class TplV3Lowerer {
             if (ref.nullable()) {
                 map.put("nullability", "NULLABLE");
             }
-            field.constraints().forEach((k, v) -> map.put(k, lowerValue(v)));
+            for (var entry : field.constraints().entrySet()) {
+                String key = entry.getKey();
+                if (RESERVED_FIELD_STRUCTURAL_KEYS.contains(key)) {
+                    throw new TplDiagnosticException(entry.getValue().span(),
+                        "Constraint '" + key + "' on field '" + field.name()
+                            + "' cannot override structural property '" + key + "'");
+                }
+                map.put(key, lowerValue(entry.getValue()));
+            }
             return map;
         }
         return List.of(field.name(), typeStr);
