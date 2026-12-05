@@ -120,45 +120,32 @@ public final class PipelineYamlDocumentLoader {
     }
 
     private static boolean looksLikeTpl(String source) {
-        int i = 0;
+        int i = skipWhitespaceAndTplComments(source, 0);
         int n = source.length();
-        while (i < n) {
-            char c = source.charAt(i);
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                i++;
-                continue;
-            }
-            if (c == '/' && i + 1 < n && source.charAt(i + 1) == '/') {
-                int nl = source.indexOf('\n', i + 2);
-                if (nl < 0) {
-                    return false;
-                }
-                i = nl + 1;
-                continue;
-            }
-            if (c == '/' && i + 1 < n && source.charAt(i + 1) == '*') {
-                int end = source.indexOf("*/", i + 2);
-                if (end < 0) {
-                    return false;
-                }
-                i = end + 2;
-                continue;
-            }
-            break;
-        }
         if (i >= n) {
             return false;
         }
         if (startsWithTplPipelineHeader(source, i)) {
             return true;
         }
-        int lineEnd = source.indexOf('\n', i);
+        int lineEnd = findLineEnd(source, i);
         String firstLine = (lineEnd < 0 ? source.substring(i) : source.substring(i, lineEnd)).trim();
         if (isYamlMappingEntry(firstLine)) {
             return false;
         }
         return TPL_USE_BLOCK_HEADER.matcher(firstLine).find()
             || TPL_OTHER_HEADER.matcher(firstLine).find();
+    }
+
+    private static int findLineEnd(String source, int fromIndex) {
+        int n = source.length();
+        for (int idx = fromIndex; idx < n; idx++) {
+            char c = source.charAt(idx);
+            if (c == '\r' || c == '\n') {
+                return idx;
+            }
+        }
+        return -1;
     }
 
     /**
@@ -252,19 +239,36 @@ public final class PipelineYamlDocumentLoader {
                 continue;
             }
             if (c == '/' && i + 1 < n && source.charAt(i + 1) == '/') {
-                int nl = source.indexOf('\n', i + 2);
-                if (nl < 0) {
+                int lineEnd = findLineEnd(source, i + 2);
+                if (lineEnd < 0) {
                     return n;
                 }
-                i = nl + 1;
+                if (source.charAt(lineEnd) == '\r' && lineEnd + 1 < n && source.charAt(lineEnd + 1) == '\n') {
+                    i = lineEnd + 2;
+                } else {
+                    i = lineEnd + 1;
+                }
                 continue;
             }
             if (c == '/' && i + 1 < n && source.charAt(i + 1) == '*') {
-                int end = source.indexOf("*/", i + 2);
-                if (end < 0) {
+                int j = i + 2;
+                int depth = 1;
+                while (j < n && depth > 0) {
+                    char ch = source.charAt(j);
+                    if (ch == '/' && j + 1 < n && source.charAt(j + 1) == '*') {
+                        depth++;
+                        j += 2;
+                    } else if (ch == '*' && j + 1 < n && source.charAt(j + 1) == '/') {
+                        depth--;
+                        j += 2;
+                    } else {
+                        j++;
+                    }
+                }
+                if (depth > 0) {
                     return n;
                 }
-                i = end + 2;
+                i = j;
                 continue;
             }
             break;

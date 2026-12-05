@@ -844,4 +844,137 @@ class TplCodeRabbitRegressionTest {
               check Order as "Process Validate Order Service"
             """));
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void roundFiveCodeRabbitRegressionsCoverCrLfLineCommentsNestedBlockCommentsRepeatedTypesAndStructuralConstraints() {
+        PipelineYamlDocumentLoader loader = new PipelineYamlDocumentLoader();
+
+        // 1. Line comments terminated by CR, CRLF, and LF (leading and trailing)
+        for (String sep : List.of("\r", "\r\n", "\n")) {
+            String tplWithComment = "// header comment" + sep
+                + "pipeline /* mid /* nested */ comment */ of string: main // line comment" + sep
+                + "  echo string // step comment" + sep;
+            Map<String, Object> loaded = (Map<String, Object>) loader.load(new StringReader(tplWithComment));
+            assertEquals(3, loaded.get("version"));
+
+            String moduleHeader = "// comment" + sep + "module com.acme" + sep + "record A" + sep + "  id: string" + sep;
+            Map<String, Object> loadedModule = (Map<String, Object>) loader.load(
+                new ByteArrayInputStream(moduleHeader.getBytes(StandardCharsets.UTF_8)));
+            assertEquals("com.acme", loadedModule.get("basePackage"));
+        }
+
+        // 2. Ordinary and nested block comments before and inside pipeline headers
+        String nonNested = "/* simple */ pipeline of string: main\n  echo string\n";
+        assertEquals(3, ((Map<?, ?>) loader.load(new StringReader(nonNested))).get("version"));
+
+        String nestedBeforeReal = "/* outer /* inner */ still inside comment */ pipeline /* a /* b */ c */ of string: main\n  echo string\n";
+        assertEquals(3, ((Map<?, ?>) loader.load(new StringReader(nestedBeforeReal))).get("version"));
+        assertEquals(3, ((Map<?, ?>) loader.load(
+            new ByteArrayInputStream(nestedBeforeReal.getBytes(StandardCharsets.UTF_8)))).get("version"));
+
+        String nestedMultiline = "/* outer\n/* inner */\nstill inside comment */\npipeline of string: main\n  echo string\n";
+        assertEquals(3, ((Map<?, ?>) loader.load(new StringReader(nestedMultiline))).get("version"));
+
+        // Unterminated nested block comment routes to YAML rather than stopping at inner closing delimiter
+        String unterminated = "/* outer /* inner */ basePackage: com.acme";
+        Object unterminatedLoaded = loader.load(new StringReader(unterminated));
+        assertInstanceOf(Map.class, unterminatedLoaded);
+        assertEquals("com.acme", ((Map<?, ?>) unterminatedLoaded).get("/* outer /* inner */ basePackage"));
+
+        // 3. Repeated and nullable type refs rejected on alias, wrap, and union payloads; allowed on repeated fields
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("rep-alias.tpl", """
+            alias Tags = list<string>
+            record A
+              id: string
+            pipeline of A: main
+              echo A
+            """));
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("rep-wrap.tpl", """
+            wrap Tags = list<string>
+            record A
+              id: string
+            pipeline of A: main
+              echo A
+            """));
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("rep-union.tpl", """
+            record Item
+              id: string
+            union Payload
+              items: list<Item>
+            pipeline of Payload: main
+              echo Payload
+            """));
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("null-alias.tpl", """
+            alias OptText = string?
+            record A
+              id: string
+            pipeline of A: main
+              echo A
+            """));
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("null-wrap.tpl", """
+            wrap OptText = string?
+            record A
+              id: string
+            pipeline of A: main
+              echo A
+            """));
+        assertThrows(TplDiagnosticException.class, () -> TplCompilerFrontend.compileString("null-union.tpl", """
+            record Item
+              id: string
+            union Payload
+              item: Item?
+            pipeline of Payload: main
+              echo Payload
+            """));
+
+        // Repeated record fields preserve their 'repeated' collection key
+        var repFieldRes = TplCompilerFrontend.compileString("rep-field.tpl", """
+            record Bag
+              items: list<string>[1..5]
+            pipeline of Bag: main
+              echo Bag
+            """);
+        Map<String, Object> bagType = (Map<String, Object>) ((Map<String, Object>) repFieldRes.document().get("types")).get("Bag");
+        List<Map<String, Object>> bagFields = (List<Map<String, Object>>) bagType.get("fields");
+        assertEquals("string", bagFields.get(0).get("repeated"));
+        assertNull(bagFields.get(0).get("type"));
+
+        // 4. Field-constraint merge rejects structural keys while preserving ordinary constraints
+        for (String key : List.of("type", "name", "repeated", "presence", "nullability", "number", "optional", "reserved")) {
+            String badField = """
+                record R
+                  code: string (%s = "bad")
+                pipeline of R: main
+                  echo R
+                """.formatted(key);
+            TplDiagnosticException ex = assertThrows(TplDiagnosticException.class,
+                () -> TplCompilerFrontend.compileString("bad-field-" + key + ".tpl", badField),
+                "Expected rejection for structural field key '" + key + "'");
+            assertTrue(ex.getMessage().contains("cannot override structural property"), ex.getMessage());
+        }
+
+        TplDiagnosticException badWrap = assertThrows(TplDiagnosticException.class,
+            () -> TplCompilerFrontend.compileString("bad-wrap-key.tpl", """
+                wrap Code = string (wraps = "int32")
+                record A
+                  code: Code
+                pipeline of A: main
+                  echo A
+                """));
+        assertTrue(badWrap.getMessage().contains("cannot override structural property"), badWrap.getMessage());
+
+        var validConstraints = TplCompilerFrontend.compileString("ok-field-constraint.tpl", """
+            record R
+              code?: string (minLength = 2, maxLength = 10)
+            pipeline of R: main
+              echo R
+            """);
+        Map<String, Object> rType = (Map<String, Object>) ((Map<String, Object>) validConstraints.document().get("types")).get("R");
+        Map<String, Object> codeField = ((List<Map<String, Object>>) rType.get("fields")).get(0);
+        assertEquals("string", codeField.get("type"));
+        assertEquals("OPTIONAL", codeField.get("presence"));
+        assertEquals(2, codeField.get("minLength"));
+        assertEquals(10, codeField.get("maxLength"));
+    }
 }
