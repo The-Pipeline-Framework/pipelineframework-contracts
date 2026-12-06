@@ -1776,6 +1776,38 @@ public class PipelineTemplateConfigLoader {
                 throw new IllegalStateException(
                     "Step '" + name + "' declares accepts/terminal, but branch-aware routing requires version: 2");
             }
+            String rawKind = readString(stepMap, "kind");
+            String normalizedKind = rawKind == null ? "" : rawKind.trim().toLowerCase(java.util.Locale.ROOT);
+            Object rawInlineExpr = stepMap.get("inlineExpression");
+            Object rawParallel = stepMap.get("parallel");
+            if (version < 3) {
+                if (rawInlineExpr != null || "expression".equals(normalizedKind)) {
+                    throw new IllegalStateException("Step '" + name + "' inlineExpression requires version: 3");
+                }
+                if (rawParallel != null || "parallel".equals(normalizedKind)) {
+                    throw new IllegalStateException("Step '" + name + "' parallel requires version: 3");
+                }
+            }
+            Optional<org.pipelineframework.config.expression.InlineStepContract> inlineExpression = Optional.empty();
+            if (rawInlineExpr != null) {
+                if (!(rawInlineExpr instanceof Map<?, ?> exprMap)) {
+                    throw new IllegalStateException("Step '" + name + "' inlineExpression must be a map");
+                }
+                inlineExpression = Optional.of(
+                    org.pipelineframework.config.expression.PureExprCanonicalizer.fromStepMap(exprMap));
+            } else if ("expression".equals(normalizedKind)) {
+                throw new IllegalStateException("Step '" + name + "' with kind 'expression' requires an 'inlineExpression' contract");
+            }
+            Optional<org.pipelineframework.config.parallel.ParallelForkJoinContract> parallel = Optional.empty();
+            if (rawParallel != null) {
+                if (!(rawParallel instanceof Map<?, ?> parMap)) {
+                    throw new IllegalStateException("Step '" + name + "' parallel must be a map");
+                }
+                parallel = Optional.of(
+                    org.pipelineframework.config.parallel.ParallelContractCodec.fromMap(parMap));
+            } else if ("parallel".equals(normalizedKind)) {
+                throw new IllegalStateException("Step '" + name + "' with kind 'parallel' requires a 'parallel' contract");
+            }
             stepInfos.add(new PipelineTemplateStep(
                 name,
                 cardinality,
@@ -1793,7 +1825,9 @@ public class PipelineTemplateConfigLoader {
                 modelInputExcludes,
                 callContext,
                 deferredOperationOutputTypeName,
-                PipelineStepPagingSyntax.read(stepMap, name)));
+                PipelineStepPagingSyntax.read(stepMap, name),
+                inlineExpression,
+                parallel));
         }
         return stepInfos;
     }

@@ -43,10 +43,6 @@ import org.pipelineframework.tpl.TplAst.*;
  */
 public final class TplModuleResolver {
 
-    /**
-     * Merged AST declarations across a root {@code .tpl} file and all transitive imports, with all
-     * {@code include(...)} references resolved to UTF-8 {@link StringVal} nodes.
-     */
     public record ResolvedProgram(
         TplFile rootFile,
         Optional<String> modulePackage,
@@ -96,27 +92,12 @@ public final class TplModuleResolver {
         }
     }
 
-    /**
-     * Resolves a root {@code .tpl} file and all of its transitive imports and includes within
-     * {@code containmentRoot}.
-     *
-     * @param rootFile path to the root {@code .tpl} file
-     * @param containmentRoot directory root that imports and includes may not escape
-     * @return resolved program and deterministic source manifest
-     */
     public static ResolvedProgram resolveFile(Path rootFile, Path containmentRoot) {
         Objects.requireNonNull(rootFile, "rootFile must not be null");
         Objects.requireNonNull(containmentRoot, "containmentRoot must not be null");
         return new TplModuleResolver(containmentRoot).resolveRoot(rootFile.toAbsolutePath().normalize());
     }
 
-    /**
-     * Resolves an in-memory {@code .tpl} string (disallowing filesystem imports/includes).
-     *
-     * @param resource logical resource name
-     * @param source UTF-8 TPL source
-     * @return resolved program and source manifest
-     */
     public static ResolvedProgram resolveInMemory(String resource, String source) {
         Objects.requireNonNull(resource, "resource must not be null");
         Objects.requireNonNull(source, "source must not be null");
@@ -384,6 +365,45 @@ public final class TplModuleResolver {
                 m.explicitTargetUnion(),
                 m.arms().stream().map(a -> resolveArm(a, baseDir)).toList(),
                 m.span());
+            case ProjectStage p -> new ProjectStage(
+                p.verb(),
+                p.inputType(),
+                p.body(),
+                p.plugins(),
+                p.modifiers().stream().map(m -> resolveModifier(m, baseDir)).toList(),
+                p.explicitName(),
+                p.terminal(),
+                p.span());
+            case RouteStage r -> new RouteStage(
+                r.inputType(),
+                r.explicitTargetType(),
+                r.branches(),
+                r.otherwise(),
+                r.plugins(),
+                r.modifiers().stream().map(m -> resolveModifier(m, baseDir)).toList(),
+                r.explicitName(),
+                r.terminal(),
+                r.span());
+            case GuardStage g -> new GuardStage(
+                g.inputType(),
+                g.predicate(),
+                g.rejectCode(),
+                g.rejectReason(),
+                g.plugins(),
+                g.modifiers().stream().map(m -> resolveModifier(m, baseDir)).toList(),
+                g.explicitName(),
+                g.terminal(),
+                g.span());
+            case ParallelStage par -> new ParallelStage(
+                par.parallelInputType(),
+                par.explicitJoinType(),
+                par.arms().stream()
+                    .map(arm -> new ParallelArm(arm.armName(), arm.explicitOutputType(), resolveFlow(arm.flow(), baseDir), arm.span()))
+                    .toList(),
+                par.plugins(),
+                par.explicitName(),
+                par.terminal(),
+                par.span());
         };
     }
 
@@ -443,6 +463,7 @@ public final class TplModuleResolver {
                 resolveMap(call.namedArgs(), baseDir),
                 call.span());
             case CompletionVal comp -> comp;
+            case InlineProjectorVal proj -> proj;
             case StringVal s -> s;
             case BoolVal b -> b;
             case IntVal i -> i;
@@ -484,6 +505,12 @@ public final class TplModuleResolver {
             if (stage instanceof StepStage s) {
                 rejectIncludesInMap(s.params());
                 rejectIncludesInModifiers(s.modifiers());
+            } else if (stage instanceof ProjectStage p) {
+                rejectIncludesInModifiers(p.modifiers());
+            } else if (stage instanceof RouteStage r) {
+                rejectIncludesInModifiers(r.modifiers());
+            } else if (stage instanceof GuardStage g) {
+                rejectIncludesInModifiers(g.modifiers());
             } else if (stage instanceof MatchStage m) {
                 for (MatchArm arm : m.arms()) {
                     if (arm.body() instanceof FlowArm f) {
@@ -491,6 +518,10 @@ public final class TplModuleResolver {
                     } else if (arm.body() instanceof TerminalArm t) {
                         t.flow().ifPresent(TplModuleResolver::rejectIncludesInFlow);
                     }
+                }
+            } else if (stage instanceof ParallelStage par) {
+                for (ParallelArm arm : par.arms()) {
+                    rejectIncludesInFlow(arm.flow());
                 }
             }
         }
