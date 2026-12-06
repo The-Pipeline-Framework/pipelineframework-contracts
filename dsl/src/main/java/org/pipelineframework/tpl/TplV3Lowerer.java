@@ -295,6 +295,15 @@ public final class TplV3Lowerer {
             }
             spans.type(t.name(), t.span());
         }
+        for (var entry : protocolTypeAliases.entrySet()) {
+            TypeDecl colliding = typesByName.get(entry.getKey());
+            if (colliding != null) {
+                throw new TplDiagnosticException(colliding.span(),
+                    "Local type '" + entry.getKey() + "' collides with protocol type alias '"
+                        + entry.getKey() + "' for '" + entry.getValue()
+                        + "'; rename the local type or use 'as <Alias>' on the protocol bind");
+            }
+        }
         for (PipelineDecl p : program.pipelines()) {
             if (pipelinesByName.putIfAbsent(p.name(), p) != null) {
                 throw new TplDiagnosticException(p.span(), "Duplicate pipeline declaration '" + p.name() + "'");
@@ -1857,33 +1866,10 @@ public final class TplV3Lowerer {
         return Optional.empty();
     }
 
-    private void populateConnectorOperation(StepStage step, Map<String, Object> map) {
-        String using = step.connectorName()
-            .or(() -> stringArg(step.params(), "using"))
-            .orElseThrow(() -> new TplDiagnosticException(step.span(),
-                "query step requires 'using <connector>.<operation>[@version]' or 'using <capability>/<operation>[@version]'"));
-        Optional<String> opOpt = step.operationName()
-            .or(() -> stringArg(step.params(), "operation"))
-            .or(() -> stringArg(step.params(), "op"));
-        String op;
-        if (opOpt.isPresent()) {
-            op = opOpt.orElseThrow();
-        } else {
-            int firstDot = using.indexOf('.');
-            if (firstDot > 0 && firstDot < using.length() - 1) {
-                op = using.substring(firstDot + 1);
-                using = using.substring(0, firstDot);
-            } else {
-                throw new TplDiagnosticException(step.span(), "query step requires an operation name");
-            }
-        }
-        int version = resolveOperationVersion(step);
-        map.put("using", using);
-        map.put("operation", op);
-        map.put("operationVersion", version);
+    private record ResolvedOperationTarget(Optional<String> connector, Optional<String> operation) {
     }
 
-    private void populateCommandOperation(StepStage step, Map<String, Object> map) {
+    private ResolvedOperationTarget resolveOperationTarget(StepStage step, boolean allowBareNativeCommand) {
         Optional<String> usingOpt = step.connectorName().or(() -> stringArg(step.params(), "using"));
         Optional<String> opOpt = step.operationName()
             .or(() -> stringArg(step.params(), "operation"))
@@ -1894,13 +1880,33 @@ public final class TplV3Lowerer {
             if (firstDot > 0 && firstDot < rawUsing.length() - 1) {
                 usingOpt = Optional.of(rawUsing.substring(0, firstDot));
                 opOpt = Optional.of(rawUsing.substring(firstDot + 1));
-            } else if (step.operationVersion().isEmpty()
+            } else if (allowBareNativeCommand
+                && step.operationVersion().isEmpty()
                 && step.params().get("version") == null
                 && step.params().get("operationVersion") == null) {
                 usingOpt = Optional.empty();
                 opOpt = Optional.of(rawUsing);
             }
         }
+        return new ResolvedOperationTarget(usingOpt, opOpt);
+    }
+
+    private void populateConnectorOperation(StepStage step, Map<String, Object> map) {
+        ResolvedOperationTarget resolved = resolveOperationTarget(step, false);
+        String using = resolved.connector().orElseThrow(() -> new TplDiagnosticException(step.span(),
+            "query step requires 'using <connector>.<operation>[@version]' or 'using <capability>/<operation>[@version]'"));
+        String op = resolved.operation().orElseThrow(() ->
+            new TplDiagnosticException(step.span(), "query step requires an operation name"));
+        int version = resolveOperationVersion(step);
+        map.put("using", using);
+        map.put("operation", op);
+        map.put("operationVersion", version);
+    }
+
+    private void populateCommandOperation(StepStage step, Map<String, Object> map) {
+        ResolvedOperationTarget resolved = resolveOperationTarget(step, true);
+        Optional<String> usingOpt = resolved.connector();
+        Optional<String> opOpt = resolved.operation();
         if (usingOpt.isPresent()) {
             map.put("using", usingOpt.orElseThrow());
             map.put("operation", opOpt.orElseThrow(() ->
@@ -1970,15 +1976,49 @@ public final class TplV3Lowerer {
             switch (key) {
                 case "immediate", "operationOutput" -> {
                     if (val instanceof IdentVal id) {
+                        String normalized = normalizeCanonicalTypeName(id.value());
                         Map<String, Object> opOut = new LinkedHashMap<>();
-                        opOut.put("type", id.value());
-                        String java = javaTypeByCanonicalName.get(id.value());
+                        opOut.put("type", normalized);
+                        String java = javaTypeByCanonicalName.get(normalized);
                         if (java != null) {
                             opOut.put("java", java);
                         }
                         out.put("operationOutput", opOut);
+                    } else if (val instanceof MapVal mv) {
+                        Map<String, Object> opOut = new LinkedHashMap<>(lowerValueMap(mv.entries()));
+                        if (opOut.get("type") instanceof String rawType) {
+                            String normalized = normalizeCanonicalTypeName(rawType);
+                            opOut.put("type", normalized);
+                            if (!opOut.containsKey("java")) {
+                                String java = javaTypeByCanonicalName.get(normalized);
+                                if (java != null) {
+                                    opOut.put("java", java);
+                                }
+                            }
+                        }
+                        out.put("operationOutput", opOut);
                     } else {
                         out.put("operationOutput", lowerValue(val));
+                    }
+                }
+                case "output" -> {
+                    if (val instanceof IdentVal id) {
+                        out.put("output", normalizeCanonicalTypeName(id.value()));
+                    } else {
+                        out.put("output", lowerValue(val));
+                    }
+                }
+                case "accepts" -> {
+                    if (val instanceof ListVal list) {
+                        List<Object> items = new ArrayList<>(list.items().size());
+                        for (ValueExpr item : list.items()) {
+                            items.add(item instanceof IdentVal id
+                                ? normalizeCanonicalTypeName(id.value())
+                                : lowerValue(item));
+                        }
+                        out.put("accepts", items);
+                    } else {
+                        out.put("accepts", lowerValue(val));
                     }
                 }
                 case "timeout" -> out.put("timeout", lowerValue(val));
@@ -2011,13 +2051,13 @@ public final class TplV3Lowerer {
         }
         ValueExpr immediate = aw.params().getOrDefault("immediate", aw.params().get("operationOutput"));
         if (immediate instanceof IdentVal id) {
-            return id.value();
+            return normalizeCanonicalTypeName(id.value());
         }
         if (immediate instanceof MapVal map && map.entries().get("type") != null) {
-            return asIdentOrString(map.entries().get("type"));
+            return normalizeCanonicalTypeName(asIdentOrString(map.entries().get("type")));
         }
         if (immediate instanceof CallVal call) {
-            return call.callee();
+            return normalizeCanonicalTypeName(call.callee());
         }
         return fallbackOutputType;
     }
@@ -2080,14 +2120,15 @@ public final class TplV3Lowerer {
     private Object lowerAwaitCompletion(ValueExpr val, String pendingType, String stepOutputType) {
         if (val instanceof CompletionVal comp) {
             Map<String, Object> out = new LinkedHashMap<>();
-            out.put("type", comp.payloadType());
+            out.put("type", normalizeCanonicalTypeName(comp.payloadType()));
             out.put("projector", resolveJavaSymbol(comp.projectorRef(), comp.span()));
             return out;
         }
         if (val instanceof InlineProjectorVal proj) {
+            String normalizedPayload = normalizeCanonicalTypeName(proj.payloadType());
             Map<String, String> env = new LinkedHashMap<>();
             env.put(proj.pendingParam(), pendingType);
-            env.put(proj.answerParam(), proj.payloadType());
+            env.put(proj.answerParam(), normalizedPayload);
             TypedExpr checked = exprTypeChecker.check(proj.body(), env, Optional.of(stepOutputType));
             if (checked.type().repeated() || checked.type().mayBeAbsentOrNull()) {
                 throw new TplDiagnosticException(proj.body().span(),
@@ -2100,9 +2141,9 @@ public final class TplV3Lowerer {
                         + "', which does not match step output type '" + stepOutputType + "'");
             }
             InlineAwaitProjectorContract contract = InlineAwaitProjectorContract.of(
-                proj.pendingParam(), proj.answerParam(), pendingType, proj.payloadType(), stepOutputType, checked.expr());
+                proj.pendingParam(), proj.answerParam(), pendingType, normalizedPayload, stepOutputType, checked.expr());
             Map<String, Object> out = new LinkedHashMap<>();
-            out.put("type", proj.payloadType());
+            out.put("type", normalizedPayload);
             out.put("inlineProjector", PureExprCanonicalizer.toMap(contract));
             return out;
         }
@@ -2111,6 +2152,8 @@ public final class TplV3Lowerer {
             for (var e : map.entries().entrySet()) {
                 if ("projector".equals(e.getKey())) {
                     comp.put("projector", resolveJavaSymbol(asIdentOrString(e.getValue()), e.getValue().span()));
+                } else if ("type".equals(e.getKey())) {
+                    comp.put("type", normalizeCanonicalTypeName(asIdentOrString(e.getValue())));
                 } else {
                     comp.put(e.getKey(), lowerValue(e.getValue()));
                 }
@@ -2118,6 +2161,10 @@ public final class TplV3Lowerer {
             return comp;
         }
         return lowerValue(val);
+    }
+
+    private String normalizeCanonicalTypeName(String rawName) {
+        return protocolTypeAliases.getOrDefault(rawName, rawName);
     }
 
     private FlowState lowerMatchStage(
@@ -2367,6 +2414,13 @@ public final class TplV3Lowerer {
                 }
             }
         }
+        if (javaParam != null && (javaIn == null || javaOut == null)) {
+            throw new TplDiagnosticException(javaParam.span(),
+                "Incomplete 'java' override on step '" + stepName
+                    + "': both input and output Java bindings must be known (got input="
+                    + (javaIn != null ? javaIn : "<unbound>") + ", output="
+                    + (javaOut != null ? javaOut : "<unbound>") + ")");
+        }
         if (javaIn != null && javaOut != null) {
             Map<String, Object> javaMap = new LinkedHashMap<>();
             javaMap.put("input", javaIn);
@@ -2434,19 +2488,15 @@ public final class TplV3Lowerer {
         }
         return switch (step.kind()) {
             case QUERY -> {
-                String conn = step.connectorName().or(() -> stringArg(step.params(), "using")).orElse("query");
-                String op = step.operationName()
-                    .or(() -> stringArg(step.params(), "operation"))
-                    .or(() -> stringArg(step.params(), "op"))
-                    .orElse("execute");
+                ResolvedOperationTarget resolved = resolveOperationTarget(step, false);
+                String conn = resolved.connector().orElse("query");
+                String op = resolved.operation().orElse("execute");
                 yield TplNaming.deriveOperationStepName(conn, op);
             }
             case COMMAND -> {
-                Optional<String> conn = step.connectorName().or(() -> stringArg(step.params(), "using"));
-                String op = step.operationName()
-                    .or(() -> stringArg(step.params(), "operation"))
-                    .or(() -> stringArg(step.params(), "op"))
-                    .orElse("execute");
+                ResolvedOperationTarget resolved = resolveOperationTarget(step, true);
+                Optional<String> conn = resolved.connector();
+                String op = resolved.operation().orElse("execute");
                 yield conn.map(c -> TplNaming.deriveOperationStepName(c, op))
                     .orElseGet(() -> TplNaming.deriveStepName(op));
             }

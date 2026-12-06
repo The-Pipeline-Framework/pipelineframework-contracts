@@ -1025,10 +1025,16 @@ public final class TplParser {
                     usingTarget = Optional.of(str.text());
                     end = str.span();
                 } else {
+                    boolean explicitJavaTarget = false;
                     if (kind == StepKind.STEP && current().isWord("java") && peekAt(1).kind() == Kind.IDENT) {
                         advance();
+                        explicitJavaTarget = true;
                     }
-                    String target = parseDottedKebabIdent();
+                    String target = explicitJavaTarget ? parseDottedIdent() : parseDottedKebabIdent();
+                    if (explicitJavaTarget && !target.contains(".") && !Character.isUpperCase(target.charAt(0))) {
+                        throw error(previous(),
+                            "Expected a qualified or UpperCamelCase Java class name after 'using java', got '" + target + "'");
+                    }
                     usingTarget = Optional.of(target);
                     end = previous().span();
                 }
