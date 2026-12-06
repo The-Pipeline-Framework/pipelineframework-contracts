@@ -157,19 +157,19 @@ public final class TplNaming {
         candidates.add(conventionalServiceClassName(verb, inputTypeName));
         if (!isProcess) {
             candidates.add(pascalVerb.endsWith(inSimple) ? pascalVerb + "Service" : pascalVerb + inSimple + "Service");
+            candidates.add(pascalVerb.endsWith(inSimple) ? pascalVerb + "Step" : pascalVerb + inSimple + "Step");
+            candidates.add(pascalVerb.endsWith(inSimple) ? pascalVerb : pascalVerb + inSimple);
         }
         candidates.add(conventionalServiceClassName(verb, outputTypeName));
         if (!isProcess) {
             candidates.add(pascalVerb.endsWith(outSimple) ? pascalVerb + "Service" : pascalVerb + outSimple + "Service");
+            candidates.add(pascalVerb.endsWith(outSimple) ? pascalVerb + "Step" : pascalVerb + outSimple + "Step");
+            candidates.add(pascalVerb.endsWith(outSimple) ? pascalVerb : pascalVerb + outSimple);
         }
         candidates.add(verbOnlyServiceClassName(verb));
         if (!isProcess) {
             candidates.add(pascalVerb + "Service");
-            candidates.add(pascalVerb.endsWith(inSimple) ? pascalVerb + "Step" : pascalVerb + inSimple + "Step");
-            candidates.add(pascalVerb.endsWith(outSimple) ? pascalVerb + "Step" : pascalVerb + outSimple + "Step");
             candidates.add(pascalVerb + "Step");
-            candidates.add(pascalVerb.endsWith(inSimple) ? pascalVerb : pascalVerb + inSimple);
-            candidates.add(pascalVerb.endsWith(outSimple) ? pascalVerb : pascalVerb + outSimple);
             candidates.add(pascalVerb);
         }
         return List.copyOf(candidates);

@@ -1241,4 +1241,112 @@ class TplCompilerFrontendTest {
         assertEquals("GLOBAL", reviewPersist.get("scope"));
         assertEquals(List.of("ReviewReady"), ((Map<String, Object>) reviewPersist.get("config")).get("targetTypes"));
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void enforcesStreamSniffingCandidateOrderingProtocolAliasesAndStepTargetDiagnostics() {
+        // 1. Stream sniffing recognizes sources starting with bind / payload / representation
+        String bindFirst = """
+            bind <acme.Req> = java com.acme.Req
+            bind <acme.Resp> = java com.acme.Resp
+            pipeline of Resp: block-fn
+              handle Req using com.acme.HandleService
+            """;
+        Map<String, Object> sniffed = (Map<String, Object>) new org.pipelineframework.config.pipeline.PipelineYamlDocumentLoader()
+            .load(new java.io.ByteArrayInputStream(bindFirst.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertTrue(sniffed.containsKey("pipelines"));
+
+        // 2. Specific austere candidate (CreateInvoice) ranks ahead of verb-only (CreateService)
+        List<String> candidates = TplNaming.candidateServiceClassNames("create", "Invoice", "Receipt");
+        assertTrue(candidates.indexOf("CreateInvoice") < candidates.indexOf("CreateService"),
+            "Expected CreateInvoice before CreateService in " + candidates);
+        assertTrue(candidates.indexOf("CreateReceipt") < candidates.indexOf("CreateService"),
+            "Expected CreateReceipt before CreateService in " + candidates);
+
+        // 3. Rejects lowercase unqualified identifier after `using java`
+        String badUsingJava = """
+            module com.acme.bad
+            app "Bad" via local
+            record A
+              id: string
+            record B
+              id: string
+            pipeline of B: main
+              handle A using java handler
+            """;
+        TplDiagnosticException badJavaEx = assertThrows(TplDiagnosticException.class,
+            () -> TplCompilerFrontend.compileString("bad-java.tpl", badUsingJava));
+        assertTrue(badJavaEx.getMessage().contains("using java"), badJavaEx.getMessage());
+
+        // 4. Query step with params derives name from resolved connector + operation (not "Execute")
+        String queryWithParams = """
+            module com.acme.q
+            app "Q" via local
+            connector gh = github.api@1
+            record A
+              id: string
+            record B
+              id: string
+            pipeline of B: main
+              query A using gh.get (capture = [id])
+            """;
+        Map<String, Object> qDoc = TplCompilerFrontend.compileString("q.tpl", queryWithParams).document();
+        Map<String, Object> qStep = ((List<Map<String, Object>>) qDoc.get("steps")).get(0);
+        assertEquals("Gh Get", qStep.get("name"));
+        assertEquals("gh", qStep.get("using"));
+        assertEquals("get", qStep.get("operation"));
+
+        // 5. Rejects protocol alias colliding with a local type name
+        String collidingAlias = """
+            module com.acme.col
+            app "Col" via local
+            bind <acme.Remote> as Item = java com.acme.Remote
+            record Item
+              id: string
+            pipeline of Item: main
+              handle Item
+            """;
+        TplDiagnosticException colEx = assertThrows(TplDiagnosticException.class,
+            () -> TplCompilerFrontend.compileString("col.tpl", collidingAlias));
+        assertTrue(colEx.getMessage().contains("collides with protocol type alias"), colEx.getMessage());
+
+        // 6. Rejects incomplete step java = (input = ...) when output has no Java binding
+        String incompleteJava = """
+            module com.acme.inc
+            app "Inc" via local
+            record A
+              id: string
+            record B
+              id: string
+            pipeline of B: main
+              handle A (java = (input = com.acme.Input))
+            """;
+        TplDiagnosticException incEx = assertThrows(TplDiagnosticException.class,
+            () -> TplCompilerFrontend.compileString("inc.tpl", incompleteJava));
+        assertTrue(incEx.getMessage().contains("Incomplete 'java' override"), incEx.getMessage());
+
+        // 7. Normalizes protocol aliases in await named parameters and completion payload
+        String awaitAlias = """
+            module com.acme.aw
+            app "Aw" via local
+            bind <acme.Ack> = java com.acme.Ack
+            bind <acme.Done> = java com.acme.Done
+            java com.acme.aw
+              record Req
+                id: string
+              record Res
+                id: string
+            pipeline of Res: main
+              command Req using submit (id = com.acme.IdGen, duplicates = return_recorded)
+                await (immediate = Ack, timeout = 5m, completion = Done via com.acme.DoneProjector)
+            """;
+        Map<String, Object> awDoc = TplCompilerFrontend.compileString("aw.tpl", awaitAlias).document();
+        Map<String, Object> awStep = ((List<Map<String, Object>>) awDoc.get("steps")).get(0);
+        Map<String, Object> awaitMap = (Map<String, Object>) awStep.get("await");
+        Map<String, Object> opOut = (Map<String, Object>) awaitMap.get("operationOutput");
+        assertEquals("<acme.Ack>", opOut.get("type"));
+        assertEquals("com.acme.Ack", opOut.get("java"));
+        Map<String, Object> comp = (Map<String, Object>) awaitMap.get("completion");
+        assertEquals("<acme.Done>", comp.get("type"));
+    }
 }
