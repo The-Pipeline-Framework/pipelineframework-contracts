@@ -969,11 +969,7 @@ public final class TplV3Lowerer {
     }
 
     private boolean resolveIncomingStreaming(String declaredType, FlowState incoming, SourceSpan span) {
-        Boolean exact = incoming.liveTypeShapes().get(declaredType);
-        if (exact != null) {
-            return exact;
-        }
-        Boolean resolved = null;
+        Boolean resolved = incoming.liveTypeShapes().get(declaredType);
         for (var entry : incoming.liveTypeShapes().entrySet()) {
             if (isVariantOfUnion(declaredType, entry.getKey())) {
                 resolved = mergeAlternativeStreaming(resolved, entry.getValue(), declaredType, span);
@@ -2457,8 +2453,12 @@ public final class TplV3Lowerer {
             for (boolean armStream : armOutputShapes.values()) {
                 convergedArmStreaming = mergeStreaming(convergedArmStreaming, armStream, match.span());
             }
-            boolean outStreaming = explicitTarget.streaming()
-                || (convergedArmStreaming != null ? convergedArmStreaming : matchInStreaming);
+            boolean armsStreaming = convergedArmStreaming != null ? convergedArmStreaming : matchInStreaming;
+            if (explicitTarget.streaming() && !armsStreaming) {
+                throw new TplDiagnosticException(match.span(),
+                    "Match to streaming target '" + targetUnion + "*' requires a streaming arm result");
+            }
+            boolean outStreaming = armsStreaming;
             FlowState merged = mergeProducedFlow(carriedOver, targetUnion, outStreaming, match.span());
             if (preservedCarrier.isPresent() && carriedOver.isEmpty()) {
                 return new FlowState(merged.typeName(), merged.streaming(), merged.liveTypeShapes(), preservedCarrier);

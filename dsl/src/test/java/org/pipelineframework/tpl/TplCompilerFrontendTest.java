@@ -1408,6 +1408,63 @@ class TplCompilerFrontendTest {
             """;
         Map<String, Object> okStreamDoc = TplCompilerFrontend.compileString("ok.tpl", scalarBToStream).document();
         assertNotNull(okStreamDoc.get("pipelines"));
+        List<Map<String, Object>> okSteps = (List<Map<String, Object>>) okStreamDoc.get("steps");
+        assertEquals("ONE_TO_MANY", okSteps.get(okSteps.size() - 1).get("cardinality"));
+
+        // 1b. Rejects explicit streaming target union when all arms are non-streaming
+        String fakeStreamTarget = """
+            module com.acme.fakestream
+            app "FakeStream" via local
+            record A
+              id: string
+            record B
+              id: string
+            union Choice
+              a: A
+              b: B
+
+            pipeline of Choice*: main
+              match Choice to Choice*
+                a: bypass
+                b: bypass
+            """;
+        TplDiagnosticException fakeStreamEx = assertThrows(TplDiagnosticException.class,
+            () -> TplCompilerFrontend.compileString("fake.tpl", fakeStreamTarget));
+        assertTrue(fakeStreamEx.getMessage().contains("requires a streaming arm result"), fakeStreamEx.getMessage());
+
+        // 1c. Rejects consuming streaming union U* when a scalar payload B of U is also live alongside unrelated D
+        String mixedUnionAndPayload = """
+            module com.acme.mixedu
+            app "MixedU" via local
+            record A
+              id: string
+            record B
+              id: string
+            record D
+              id: string
+            union Choice
+              a: A
+              b: B
+            union Tri
+              a: A
+              b: B
+              d: D
+
+            pipeline of Choice*: toChoiceStream
+              spread A
+
+            pipeline of Choice*: main
+              seed Tri (sideEffect = true)
+              match Tri
+                a: bypass
+                b: bypass
+                d: bypass
+              pipeline A using toChoiceStream
+              consume Choice* (streaming = true)
+            """;
+        TplDiagnosticException mixedUEx = assertThrows(TplDiagnosticException.class,
+            () -> TplCompilerFrontend.compileString("mixedu.tpl", mixedUnionAndPayload));
+        assertTrue(mixedUEx.getMessage().contains("mixes streaming ('*') and non-streaming alternatives"), mixedUEx.getMessage());
 
         // 2. Terminal arm exit validates EVERY surviving liveType, not only typeName()
         String leakyTerminalArm = """
