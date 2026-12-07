@@ -128,8 +128,7 @@ public final class PipelineYamlDocumentLoader {
         if (startsWithTplPipelineHeader(source, i)) {
             return true;
         }
-        int lineEnd = findLineEnd(source, i);
-        String firstLine = (lineEnd < 0 ? source.substring(i) : source.substring(i, lineEnd)).trim();
+        String firstLine = firstLogicalTplLine(source, i);
         if (isYamlMappingEntry(firstLine)) {
             return false;
         }
@@ -174,10 +173,10 @@ public final class PipelineYamlDocumentLoader {
         if (i < 0) {
             return false;
         }
-        if (i < n && source.charAt(i) == '*') {
-            i++;
-        }
         i = skipWhitespaceAndTplComments(source, i);
+        if (i < n && source.charAt(i) == '*') {
+            i = skipWhitespaceAndTplComments(source, i + 1);
+        }
         if (i >= n || source.charAt(i) != ':') {
             return false;
         }
@@ -274,6 +273,85 @@ public final class PipelineYamlDocumentLoader {
             break;
         }
         return i;
+    }
+
+    private static String firstLogicalTplLine(String source, int startIdx) {
+        StringBuilder out = new StringBuilder();
+        boolean inDouble = false;
+        boolean inSingle = false;
+        int n = source.length();
+        int idx = startIdx;
+        while (idx < n) {
+            char c = source.charAt(idx);
+            if (!inDouble && !inSingle) {
+                if (c == '\r' || c == '\n') {
+                    break;
+                }
+                if (c == '/' && idx + 1 < n && source.charAt(idx + 1) == '/'
+                    && (idx == startIdx || Character.isWhitespace(source.charAt(idx - 1)))) {
+                    break;
+                }
+                if (c == '/' && idx + 1 < n && source.charAt(idx + 1) == '*') {
+                    int j = idx + 2;
+                    int depth = 1;
+                    while (j < n && depth > 0) {
+                        char ch = source.charAt(j);
+                        if (ch == '/' && j + 1 < n && source.charAt(j + 1) == '*') {
+                            depth++;
+                            j += 2;
+                        } else if (ch == '*' && j + 1 < n && source.charAt(j + 1) == '/') {
+                            depth--;
+                            j += 2;
+                        } else {
+                            j++;
+                        }
+                    }
+                    if (depth > 0) {
+                        break;
+                    }
+                    out.append(' ');
+                    idx = j;
+                    continue;
+                }
+                boolean canStartQuote = idx == startIdx
+                    || Character.isWhitespace(source.charAt(idx - 1))
+                    || source.charAt(idx - 1) == '{'
+                    || source.charAt(idx - 1) == '['
+                    || source.charAt(idx - 1) == ',';
+                if (c == '"' && canStartQuote) {
+                    inDouble = true;
+                } else if (c == '\'' && canStartQuote) {
+                    inSingle = true;
+                }
+                out.append(c);
+                idx++;
+            } else if (inDouble) {
+                out.append(c);
+                if (c == '\\' && idx + 1 < n) {
+                    out.append(source.charAt(idx + 1));
+                    idx += 2;
+                } else {
+                    if (c == '"') {
+                        inDouble = false;
+                    }
+                    idx++;
+                }
+            } else {
+                out.append(c);
+                if (c == '\'') {
+                    if (idx + 1 < n && source.charAt(idx + 1) == '\'') {
+                        out.append('\'');
+                        idx += 2;
+                    } else {
+                        inSingle = false;
+                        idx++;
+                    }
+                } else {
+                    idx++;
+                }
+            }
+        }
+        return out.toString().trim();
     }
 
     private static boolean isYamlMappingEntry(String line) {

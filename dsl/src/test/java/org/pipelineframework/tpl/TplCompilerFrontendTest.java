@@ -1348,4 +1348,151 @@ class TplCompilerFrontendTest {
         Map<String, Object> comp = (Map<String, Object>) awaitMap.get("completion");
         assertEquals("<acme.Done>", comp.get("type"));
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void enforcesPerAlternativeStreamingTerminalLiveTypesBypassCarrierAndCommentAwareSniffing(@TempDir Path tempDir) throws Exception {
+        // 1. Per-alternative streaming shape: scalar B retained alongside streaming C* must reject batch B*
+        String mixedStreamBypass = """
+            module com.acme.stream
+            app "Stream" via local
+            record A
+              id: string
+            record B
+              id: string
+            record C
+              id: string
+            union Choice
+              a: A
+              b: B
+
+            pipeline of C*: expand
+              spread A
+
+            pipeline of C*: main
+              seed Choice (sideEffect = true)
+              match Choice
+                a: bypass
+                b: bypass
+              pipeline A using expand
+              batch B* (streaming = true)
+            """;
+        TplDiagnosticException mixedEx = assertThrows(TplDiagnosticException.class,
+            () -> TplCompilerFrontend.compileString("mixed.tpl", mixedStreamBypass));
+        assertTrue(mixedEx.getMessage().contains("non-streaming"), mixedEx.getMessage());
+
+        // Scalar B step consuming retained scalar B alongside streaming C* succeeds when producing C*
+        String scalarBToStream = """
+            module com.acme.streamok
+            app "StreamOk" via local
+            record A
+              id: string
+            record B
+              id: string
+            record C
+              id: string
+            union Choice
+              a: A
+              b: B
+
+            pipeline of C*: expand
+              spread A
+
+            pipeline of C*: main
+              seed Choice (sideEffect = true)
+              match Choice
+                a: bypass
+                b: bypass
+              pipeline A using expand
+              expandB B
+            """;
+        Map<String, Object> okStreamDoc = TplCompilerFrontend.compileString("ok.tpl", scalarBToStream).document();
+        assertNotNull(okStreamDoc.get("pipelines"));
+
+        // 2. Terminal arm exit validates EVERY surviving liveType, not only typeName()
+        String leakyTerminalArm = """
+            module com.acme.term
+            app "Term" via local
+            record A
+              id: string
+            record B
+              id: string
+            record Result
+              id: string
+            union Inner
+              a: A
+              b: B
+            union Outer
+              inner: Inner
+              done: Result
+
+            pipeline of Result: main
+              match Outer
+                inner: terminal
+                  match Inner
+                    a: bypass
+                    b: bypass
+                  finish A
+                done: terminal
+            """;
+        TplDiagnosticException termEx = assertThrows(TplDiagnosticException.class,
+            () -> TplCompilerFrontend.compileString("term.tpl", leakyTerminalArm));
+        assertTrue(termEx.getMessage().contains("'B'"), termEx.getMessage());
+
+        // 3. Bypass-only match preserves entry union carrier + selector so PipelineTemplateConfigLoader accepts it
+        String bypassOnlyEntry = """
+            module com.acme.bypass
+            app "Bypass" via local
+            record A
+              id: string
+            record B
+              id: string
+            record Result
+              id: string
+            union Choice
+              a: A
+              b: B
+
+            pipeline of Result: main
+              match Choice
+                a: bypass
+                b: bypass
+              transform A
+              finish B
+            """;
+        TplCompilationResult bypassRes = TplCompilerFrontend.compileString("bypass.tpl", bypassOnlyEntry);
+        List<Map<String, Object>> bypassSteps = (List<Map<String, Object>>) bypassRes.document().get("steps");
+        assertEquals(2, bypassSteps.size());
+        assertEquals("Choice", bypassSteps.get(0).get("input"));
+        assertEquals(List.of("A"), bypassSteps.get(0).get("accepts"));
+        assertEquals("B", bypassSteps.get(1).get("input"));
+        Path bypassFile = tempDir.resolve("bypass.tpl");
+        Files.writeString(bypassFile, bypassOnlyEntry);
+        var loaded = new org.pipelineframework.config.template.PipelineTemplateConfigLoader().load(bypassFile);
+        assertEquals("Choice", loaded.steps().get(0).inputTypeName());
+        assertEquals(List.of("A"), loaded.steps().get(0).accepts());
+
+        // 4. Block comment with ':' in TPL header is detected as TPL (not YAML mapping)
+        String commentedHeader = """
+            module /* note: prod */ com.acme.comment
+            app "Comment" via local
+            record Req
+              id: string
+            record Res
+              id: string
+            pipeline of Res: main
+              handle Req
+            """;
+        var loader = new org.pipelineframework.config.pipeline.PipelineYamlDocumentLoader();
+        Object commentDoc = loader.load(new java.io.StringReader(commentedHeader));
+        assertTrue(commentDoc instanceof Map<?, ?> m && "com.acme.comment".equals(m.get("basePackage")));
+
+        // 5. Whitespace before '*' in pipeline header is detected as TPL
+        String spacedStreamHeader = """
+            pipeline of string *: main
+              split string
+            """;
+        Object spacedDoc = loader.load(new java.io.StringReader(spacedStreamHeader));
+        assertTrue(spacedDoc instanceof Map<?, ?> m && Integer.valueOf(3).equals(m.get("version")));
+    }
 }
