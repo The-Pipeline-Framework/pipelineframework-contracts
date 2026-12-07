@@ -1095,8 +1095,10 @@ public final class TplV3Lowerer {
         }
 
         Optional<UnionAcceptHint> effectiveAcceptHint = resolveEffectiveAcceptHint(acceptHint, incomingState, declaredInType);
-        boolean unwrapUnionAcceptForDynamic = step.kind() == StepKind.DYNAMIC && effectiveAcceptHint.isPresent();
-        String inputTypeName = unwrapUnionAcceptForDynamic
+        boolean unwrapUnionAccept = (step.kind() == StepKind.DYNAMIC
+            || step.kind() == StepKind.QUERY
+            || step.kind() == StepKind.COMMAND) && effectiveAcceptHint.isPresent();
+        String inputTypeName = unwrapUnionAccept
             ? effectiveAcceptHint.orElseThrow().acceptedVariantType()
             : effectiveAcceptHint.map(UnionAcceptHint::unionTypeName).orElse(declaredInType);
         String effectiveJavaInputLogical = effectiveAcceptHint.map(UnionAcceptHint::acceptedVariantType).orElse(declaredInType);
@@ -1169,7 +1171,7 @@ public final class TplV3Lowerer {
         map.put("cardinality", cardinality);
         map.put("input", inputTypeName);
         Map<String, Boolean> remainingAfterStep = remainingLiveShapes(incomingState, declaredInType);
-        if (effectiveAcceptHint.isPresent() && !unwrapUnionAcceptForDynamic) {
+        if (effectiveAcceptHint.isPresent() && !unwrapUnionAccept) {
             map.put("accepts", List.of(effectiveAcceptHint.orElseThrow().acceptedVariantType()));
         } else if (effectiveAcceptHint.isEmpty() && !remainingAfterStep.isEmpty() && !incomingState.liveTypes().contains(declaredInType)) {
             List<String> matchedVariants = new ArrayList<>();

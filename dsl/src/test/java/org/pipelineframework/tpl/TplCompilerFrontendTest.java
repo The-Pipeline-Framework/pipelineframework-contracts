@@ -1552,4 +1552,90 @@ class TplCompilerFrontendTest {
         Object spacedDoc = loader.load(new java.io.StringReader(spacedStreamHeader));
         assertTrue(spacedDoc instanceof Map<?, ?> m && Integer.valueOf(3).equals(m.get("version")));
     }
+
+    @Test
+    void unwrapsUnionAcceptForConnectorQueryAndCommandStepsInMatchArms(@TempDir Path tempDir) throws Exception {
+        String tpl = """
+            module com.acme.agent
+            app "Agent" via local
+
+            connector llm = llm.query@1
+            connector ops = graphql.client@1
+
+            record AgentState
+              objective: string
+              effectScope: string
+
+            record AgentTurn
+              state: AgentState
+              nextEffectKey: string
+
+            record AgentCompletion
+              summary: string
+
+            record MutationRequest
+              effectKey: string
+              payload: string
+
+            union TurnGate
+              ready: AgentTurn
+              complete: AgentCompletion
+
+            union Decision
+              call: <tpf.llm.AgentCall>
+              complete: AgentCompletion
+
+            pipeline of AgentCompletion: main
+              prepare AgentState
+              match TurnGate
+                ready:
+                  query AgentTurn using llm.decide@1 (
+                    config = (
+                      instructions = "Decide next action.",
+                      modelInputExcludes = [state.effectScope, nextEffectKey],
+                      callContext = (state = state)
+                    ),
+                    callables = (
+                      mutate = (
+                        using = ops,
+                        operation = execute.mutation,
+                        operationVersion = 1,
+                        kind = command,
+                        input = MutationRequest,
+                        trustedArguments = (effectKey = nextEffectKey)
+                      )
+                    )
+                  ) as "Decide operation"
+                  match Decision
+                    call:
+                      finish <tpf.llm.AgentCall>
+                    complete: terminal
+                complete: terminal
+            """;
+        Path file = tempDir.resolve("agent.tpl");
+        Files.writeString(file, tpl);
+        var agentCall = new org.pipelineframework.protocol.ProtocolTypeDescriptor(
+            new org.pipelineframework.protocol.ProtocolTypeIdentity(
+                org.pipelineframework.connector.ConnectorProviderId.of("tpf.llm"), "AgentCall"),
+            new org.pipelineframework.config.template.PipelineTemplateTypeDefinition.RecordType(
+                "AgentCall",
+                List.of(
+                    new org.pipelineframework.config.template.PipelineTemplateTypeDefinition.Field(
+                        "binding", new org.pipelineframework.config.template.PipelineTemplateTypeReference.Scalar("string")),
+                    new org.pipelineframework.config.template.PipelineTemplateTypeDefinition.Field(
+                        "operation", new org.pipelineframework.config.template.PipelineTemplateTypeReference.Scalar("string")))));
+        var loaded = new org.pipelineframework.config.template.PipelineTemplateConfigLoader(
+            System::getProperty,
+            System::getenv,
+            msg -> {},
+            new org.pipelineframework.protocol.ProtocolTypeRegistry(
+                List.of(agentCall),
+                new org.pipelineframework.connector.ConnectorProviderManifestCatalog(List.of()))).load(file);
+        var decideStep = loaded.steps().stream()
+            .filter(s -> "Decide operation".equals(s.name()))
+            .findFirst()
+            .orElseThrow();
+        assertEquals("AgentTurn", decideStep.inputTypeName());
+        assertTrue(decideStep.accepts().isEmpty());
+    }
 }
