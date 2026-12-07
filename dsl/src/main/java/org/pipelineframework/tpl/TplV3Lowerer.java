@@ -59,17 +59,33 @@ public final class TplV3Lowerer {
     private record PipelineStepRecord(String pipelineName, String stepName, String normalizedToken) {
     }
 
-    private record FlowState(String typeName, boolean streaming, Set<String> liveTypes) {
+    private record FlowState(
+        String typeName,
+        boolean streaming,
+        Map<String, Boolean> liveTypeShapes,
+        Optional<String> carrierUnion
+    ) {
         FlowState(String typeName, boolean streaming) {
-            this(typeName, streaming, Set.of(typeName));
+            this(typeName, streaming, singleShape(typeName, streaming), Optional.empty());
         }
 
         FlowState {
-            Set<String> copy = new LinkedHashSet<>(liveTypes);
+            Map<String, Boolean> copy = new LinkedHashMap<>(liveTypeShapes);
             if (copy.isEmpty()) {
-                copy.add(typeName);
+                copy.put(typeName, streaming);
             }
-            liveTypes = java.util.Collections.unmodifiableSet(copy);
+            liveTypeShapes = java.util.Collections.unmodifiableMap(copy);
+            carrierUnion = Objects.requireNonNull(carrierUnion, "carrierUnion must not be null");
+        }
+
+        Set<String> liveTypes() {
+            return liveTypeShapes.keySet();
+        }
+
+        private static Map<String, Boolean> singleShape(String typeName, boolean streaming) {
+            Map<String, Boolean> m = new LinkedHashMap<>();
+            m.put(typeName, streaming);
+            return m;
         }
     }
 
@@ -754,7 +770,9 @@ public final class TplV3Lowerer {
             false);
 
         if (finalState != null) {
-            for (String live : finalState.liveTypes()) {
+            for (var liveEntry : finalState.liveTypeShapes().entrySet()) {
+                String live = liveEntry.getKey();
+                boolean liveStreaming = liveEntry.getValue();
                 if (!live.equals(expectedExit.typeName())
                     && !isVariantOfUnion(live, expectedExit.typeName())) {
                     throw new TplDiagnosticException(
@@ -762,14 +780,14 @@ public final class TplV3Lowerer {
                         "Pipeline '" + pipeline.name() + "' ends with type '" + live
                             + "' which does not match declared output '" + expectedExit.typeName() + "'");
                 }
-            }
-            if (finalState.streaming() != expectedExit.streaming()) {
-                throw new TplDiagnosticException(
-                    pipeline.span(),
-                    "Pipeline '" + pipeline.name() + "' ends with "
-                        + (finalState.streaming() ? "streaming ('*')" : "non-streaming")
-                        + " shape, contradicting declared output '"
-                        + expectedExit.typeName() + (expectedExit.streaming() ? "*" : "") + "'");
+                if (liveStreaming != expectedExit.streaming()) {
+                    throw new TplDiagnosticException(
+                        pipeline.span(),
+                        "Pipeline '" + pipeline.name() + "' ends with "
+                            + (liveStreaming ? "streaming ('*')" : "non-streaming")
+                            + " shape for '" + live + "', contradicting declared output '"
+                            + expectedExit.typeName() + (expectedExit.streaming() ? "*" : "") + "'");
+                }
             }
         }
 
@@ -859,17 +877,18 @@ public final class TplV3Lowerer {
                         ? incomingState.typeName()
                         : incomingState.liveTypes()) + "'");
         }
+        boolean incomingStreamingForDeclared = resolveIncomingStreaming(declaredInType, incomingState, declaredIn.span());
         boolean effectiveInStreaming;
-        if (allowPerItemInput && incomingState.streaming() && !declaredIn.streaming()) {
+        if (allowPerItemInput && incomingStreamingForDeclared && !declaredIn.streaming()) {
             // Inside a streaming match arm, steps operate per-item without repeating '*'
             effectiveInStreaming = false;
-        } else if (declaredIn.streaming() != incomingState.streaming()) {
+        } else if (declaredIn.streaming() != incomingStreamingForDeclared) {
             throw new TplDiagnosticException(declaredIn.span(),
                 "Step '" + step.verb() + "' declares "
                     + (declaredIn.streaming() ? "streaming ('*')" : "non-streaming")
                     + " input '" + declaredInType + (declaredIn.streaming() ? "*" : "")
                     + "', but incoming flow is "
-                    + (incomingState.streaming() ? "streaming ('*')" : "non-streaming"));
+                    + (incomingStreamingForDeclared ? "streaming ('*')" : "non-streaming"));
         } else {
             effectiveInStreaming = declaredIn.streaming();
         }
@@ -883,11 +902,20 @@ public final class TplV3Lowerer {
                 "Step '" + provisionalName + "' cannot set both sideEffect = true and streaming = true");
         }
 
-        boolean unwrapUnionAcceptForDynamic = step.kind() == StepKind.DYNAMIC && acceptHint.isPresent();
+        Optional<UnionAcceptHint> effectiveAcceptHint = acceptHint;
+        if (effectiveAcceptHint.isEmpty()
+            && incomingState.carrierUnion().isPresent()
+            && !declaredInType.equals(incomingState.carrierUnion().orElseThrow())
+            && isAssignableToUnion(declaredInType, incomingState.carrierUnion().orElseThrow())) {
+            effectiveAcceptHint = Optional.of(
+                new UnionAcceptHint(incomingState.carrierUnion().orElseThrow(), declaredInType));
+        }
+
+        boolean unwrapUnionAcceptForDynamic = step.kind() == StepKind.DYNAMIC && effectiveAcceptHint.isPresent();
         String inputTypeName = unwrapUnionAcceptForDynamic
-            ? acceptHint.orElseThrow().acceptedVariantType()
-            : acceptHint.map(UnionAcceptHint::unionTypeName).orElse(declaredInType);
-        String effectiveJavaInputLogical = acceptHint.map(UnionAcceptHint::acceptedVariantType).orElse(declaredInType);
+            ? effectiveAcceptHint.orElseThrow().acceptedVariantType()
+            : effectiveAcceptHint.map(UnionAcceptHint::unionTypeName).orElse(declaredInType);
+        String effectiveJavaInputLogical = effectiveAcceptHint.map(UnionAcceptHint::acceptedVariantType).orElse(declaredInType);
 
         if (step.kind() == StepKind.PIPELINE) {
             validatePipelineCallInput(enclosingPipeline, step, provisionalName, declaredInType, effectiveInStreaming);
@@ -952,10 +980,10 @@ public final class TplV3Lowerer {
 
         map.put("cardinality", cardinality);
         map.put("input", inputTypeName);
-        Set<String> remainingAfterStep = remainingLiveTypes(incomingState, declaredInType);
-        if (acceptHint.isPresent() && !unwrapUnionAcceptForDynamic) {
-            map.put("accepts", List.of(acceptHint.orElseThrow().acceptedVariantType()));
-        } else if (acceptHint.isEmpty() && !remainingAfterStep.isEmpty() && !incomingState.liveTypes().contains(declaredInType)) {
+        Map<String, Boolean> remainingAfterStep = remainingLiveShapes(incomingState, declaredInType);
+        if (effectiveAcceptHint.isPresent() && !unwrapUnionAcceptForDynamic) {
+            map.put("accepts", List.of(effectiveAcceptHint.orElseThrow().acceptedVariantType()));
+        } else if (effectiveAcceptHint.isEmpty() && !remainingAfterStep.isEmpty() && !incomingState.liveTypes().contains(declaredInType)) {
             List<String> matchedVariants = new ArrayList<>();
             for (String v : unionVariantPayloads(declaredInType)) {
                 if (incomingState.liveTypes().contains(v)) {
@@ -1057,10 +1085,10 @@ public final class TplV3Lowerer {
 
         stepsOut.add(map);
         // Preserve enclosing streaming context when running per-item inside a streaming match arm
-        boolean propagatedStreaming = allowPerItemInput && incomingState.streaming() && !effectiveInStreaming
+        boolean propagatedStreaming = allowPerItemInput && incomingStreamingForDeclared && !effectiveInStreaming
             ? true
             : outStreaming;
-        return mergeProducedFlow(remainingAfterStep, outputTypeName, propagatedStreaming);
+        return mergeProducedFlow(remainingAfterStep, outputTypeName, propagatedStreaming, step.span());
     }
 
     private boolean matchesIncomingFlow(String declaredType, FlowState incoming) {
@@ -1083,6 +1111,49 @@ public final class TplV3Lowerer {
         return false;
     }
 
+    private boolean resolveIncomingStreaming(String declaredType, FlowState incoming, SourceSpan span) {
+        Boolean exact = incoming.liveTypeShapes().get(declaredType);
+        if (exact != null) {
+            return exact;
+        }
+        Boolean resolved = null;
+        for (var entry : incoming.liveTypeShapes().entrySet()) {
+            if (isVariantOfUnion(declaredType, entry.getKey())) {
+                resolved = mergeAlternativeStreaming(resolved, entry.getValue(), declaredType, span);
+            }
+        }
+        Set<String> declaredVariants = unionVariantPayloads(declaredType);
+        if (!declaredVariants.isEmpty()) {
+            for (String v : declaredVariants) {
+                Boolean variantShape = incoming.liveTypeShapes().get(v);
+                if (variantShape != null) {
+                    resolved = mergeAlternativeStreaming(resolved, variantShape, declaredType, span);
+                }
+            }
+        }
+        return resolved != null ? resolved : incoming.streaming();
+    }
+
+    private boolean mergeAlternativeStreaming(Boolean existing, boolean next, String typeName, SourceSpan span) {
+        if (existing == null) {
+            return next;
+        }
+        if (existing != next) {
+            throw new TplDiagnosticException(span,
+                "Incoming flow for '" + typeName + "' mixes streaming ('*') and non-streaming alternatives");
+        }
+        return existing;
+    }
+
+    private void recordLiveShape(Map<String, Boolean> shapes, String typeName, boolean streaming, SourceSpan span) {
+        Boolean existing = shapes.get(typeName);
+        if (existing != null && existing != streaming) {
+            throw new TplDiagnosticException(span,
+                "Flow type '" + typeName + "' cannot mix streaming ('*') and non-streaming shapes");
+        }
+        shapes.put(typeName, streaming);
+    }
+
     private Set<String> unionVariantPayloads(String unionName) {
         if (!(typesByName.get(unionName) instanceof UnionDecl union)) {
             return Set.of();
@@ -1094,24 +1165,34 @@ public final class TplV3Lowerer {
         return out;
     }
 
-    private Set<String> remainingLiveTypes(FlowState incoming, String consumedType) {
-        Set<String> remaining = new LinkedHashSet<>(incoming.liveTypes());
+    private Map<String, Boolean> remainingLiveShapes(FlowState incoming, String consumedType) {
+        Map<String, Boolean> remaining = new LinkedHashMap<>(incoming.liveTypeShapes());
         remaining.remove(consumedType);
-        remaining.removeAll(unionVariantPayloads(consumedType));
+        for (String v : unionVariantPayloads(consumedType)) {
+            remaining.remove(v);
+        }
         return remaining;
     }
 
-    private FlowState mergeProducedFlow(Set<String> remaining, String producedType, boolean streaming) {
+    private FlowState mergeProducedFlow(Map<String, Boolean> remaining, String producedType, boolean streaming, SourceSpan span) {
         if (remaining.isEmpty()) {
             return new FlowState(producedType, streaming);
         }
         Set<String> producedVariants = unionVariantPayloads(producedType);
-        if (!producedVariants.isEmpty() && producedVariants.containsAll(remaining)) {
+        if (!producedVariants.isEmpty() && producedVariants.containsAll(remaining.keySet())) {
+            for (var entry : remaining.entrySet()) {
+                if (entry.getValue() != streaming) {
+                    throw new TplDiagnosticException(span,
+                        "Cannot converge " + (entry.getValue() ? "streaming ('*')" : "non-streaming")
+                            + " '" + entry.getKey() + "' and " + (streaming ? "streaming ('*')" : "non-streaming")
+                            + " '" + producedType + "'");
+                }
+            }
             return new FlowState(producedType, streaming);
         }
-        Set<String> merged = new LinkedHashSet<>(remaining);
-        merged.add(producedType);
-        return new FlowState(producedType, streaming, merged);
+        Map<String, Boolean> merged = new LinkedHashMap<>(remaining);
+        recordLiveShape(merged, producedType, streaming, span);
+        return new FlowState(producedType, streaming, merged, Optional.empty());
     }
 
     private void validatePipelineCallInput(
@@ -1550,9 +1631,10 @@ public final class TplV3Lowerer {
                     + "', but incoming flow type is '"
                     + (inState.liveTypes().size() == 1 ? inState.typeName() : inState.liveTypes()) + "'");
         }
-        Set<String> carriedOver = remainingLiveTypes(inState, declaredMatchType);
-        if (!(allowPerItemInput && inState.streaming() && !match.matchType().streaming())
-            && match.matchType().streaming() != inState.streaming()) {
+        boolean matchInStreaming = resolveIncomingStreaming(declaredMatchType, inState, match.matchType().span());
+        Map<String, Boolean> carriedOver = remainingLiveShapes(inState, declaredMatchType);
+        if (!(allowPerItemInput && matchInStreaming && !match.matchType().streaming())
+            && match.matchType().streaming() != matchInStreaming) {
             throw new TplDiagnosticException(match.matchType().span(),
                 "match declares " + (match.matchType().streaming() ? "streaming ('*')" : "non-streaming")
                     + " union '" + declaredMatchType + "', contradicting incoming flow shape");
@@ -1576,8 +1658,8 @@ public final class TplV3Lowerer {
             .map(this::renderTypeRefName)
             .or(() -> nextExpected.map(FlowState::typeName).filter(this::isUnionType));
 
-        Set<String> armOutputTypes = new LinkedHashSet<>();
-        Boolean convergedStreaming = null;
+        Map<String, Boolean> armOutputShapes = new LinkedHashMap<>();
+        int stepsBeforeMatch = stepsOut.size() + deferredTailRecurses.size();
 
         for (MatchArm arm : match.arms()) {
             UnionVariantDecl variant = variantsByDisc.get(arm.variantName());
@@ -1596,10 +1678,7 @@ public final class TplV3Lowerer {
                 : Optional.empty();
 
             switch (arm.body()) {
-                case BypassArm ignored -> {
-                    armOutputTypes.add(variantPayloadType);
-                    convergedStreaming = mergeStreaming(convergedStreaming, inState.streaming(), arm.span());
-                }
+                case BypassArm ignored -> recordLiveShape(armOutputShapes, variantPayloadType, matchInStreaming, arm.span());
                 case TerminalArm term -> {
                     TypeRef encOutRef = enclosingPipeline.outputType();
                     String enclosingOutput = renderTypeRefName(encOutRef);
@@ -1614,28 +1693,33 @@ public final class TplV3Lowerer {
                         FlowState termEnd = lowerFlow(
                             enclosingPipeline,
                             termFlow,
-                            new FlowState(variantPayloadType, inState.streaming()),
+                            new FlowState(variantPayloadType, matchInStreaming),
                             termHint,
                             Optional.of(new FlowState(enclosingOutput, encOutRef.streaming())),
                             stepsOut,
                             deferredTailRecurses,
                             seenStepNames,
                             true,
-                            inState.streaming());
+                            matchInStreaming);
                         if (termEnd != null) {
-                            if (!termEnd.typeName().equals(enclosingOutput)
-                                && !isVariantOfUnion(termEnd.typeName(), enclosingOutput)) {
-                                throw new TplDiagnosticException(arm.span(),
-                                    "Terminal match arm '" + arm.variantName() + "' produces '" + termEnd.typeName()
-                                        + "', which does not match enclosing pipeline '" + enclosingPipeline.name()
-                                        + "' output '" + enclosingOutput + "'");
-                            }
-                            if (termEnd.streaming() != encOutRef.streaming()) {
-                                throw new TplDiagnosticException(arm.span(),
-                                    "Terminal match arm '" + arm.variantName() + "' produces "
-                                        + (termEnd.streaming() ? "streaming ('*')" : "non-streaming")
-                                        + " shape, which does not match enclosing pipeline '" + enclosingPipeline.name()
-                                        + "' output '" + enclosingOutput + (encOutRef.streaming() ? "*" : "") + "'");
+                            for (var liveEntry : termEnd.liveTypeShapes().entrySet()) {
+                                String liveType = liveEntry.getKey();
+                                boolean liveStreaming = liveEntry.getValue();
+                                if (!liveType.equals(enclosingOutput)
+                                    && !isVariantOfUnion(liveType, enclosingOutput)) {
+                                    throw new TplDiagnosticException(arm.span(),
+                                        "Terminal match arm '" + arm.variantName() + "' produces '" + liveType
+                                            + "', which does not match enclosing pipeline '" + enclosingPipeline.name()
+                                            + "' output '" + enclosingOutput + "'");
+                                }
+                                if (liveStreaming != encOutRef.streaming()) {
+                                    throw new TplDiagnosticException(arm.span(),
+                                        "Terminal match arm '" + arm.variantName() + "' produces "
+                                            + (liveStreaming ? "streaming ('*')" : "non-streaming")
+                                            + " shape for '" + liveType
+                                            + "', which does not match enclosing pipeline '" + enclosingPipeline.name()
+                                            + "' output '" + enclosingOutput + (encOutRef.streaming() ? "*" : "") + "'");
+                                }
                             }
                         }
                     } else {
@@ -1646,10 +1730,10 @@ public final class TplV3Lowerer {
                                     + "', which does not match enclosing pipeline '" + enclosingPipeline.name()
                                     + "' output '" + enclosingOutput + "'");
                         }
-                        if (inState.streaming() != encOutRef.streaming()) {
+                        if (matchInStreaming != encOutRef.streaming()) {
                             throw new TplDiagnosticException(arm.span(),
                                 "Terminal pass-through arm '" + arm.variantName() + "' yields "
-                                    + (inState.streaming() ? "streaming ('*')" : "non-streaming")
+                                    + (matchInStreaming ? "streaming ('*')" : "non-streaming")
                                     + " shape, which does not match enclosing pipeline '" + enclosingPipeline.name()
                                     + "' output '" + enclosingOutput + (encOutRef.streaming() ? "*" : "") + "'");
                         }
@@ -1665,24 +1749,25 @@ public final class TplV3Lowerer {
                         armExpected = Optional.empty();
                     } else {
                         armExpected = nextExpected.map(fs ->
-                            inState.streaming() && fs.streaming()
+                            matchInStreaming && fs.streaming()
                                 ? new FlowState(fs.typeName(), false)
                                 : fs);
                     }
                     FlowState armEnd = lowerFlow(
                         enclosingPipeline,
                         flowArm.flow(),
-                        new FlowState(variantPayloadType, inState.streaming()),
+                        new FlowState(variantPayloadType, matchInStreaming),
                         hint,
                         armExpected,
                         stepsOut,
                         deferredTailRecurses,
                         seenStepNames,
                         false,
-                        inState.streaming());
+                        matchInStreaming);
                     if (armEnd != null) {
-                        armOutputTypes.addAll(armEnd.liveTypes());
-                        convergedStreaming = mergeStreaming(convergedStreaming, armEnd.streaming(), arm.span());
+                        for (var liveEntry : armEnd.liveTypeShapes().entrySet()) {
+                            recordLiveShape(armOutputShapes, liveEntry.getKey(), liveEntry.getValue(), arm.span());
+                        }
                     }
                 }
             }
@@ -1700,45 +1785,72 @@ public final class TplV3Lowerer {
                     + String.join(", ", missing));
         }
 
-        if (armOutputTypes.isEmpty() && carriedOver.isEmpty()) {
+        if (armOutputShapes.isEmpty() && carriedOver.isEmpty()) {
             TypeRef encOut = enclosingPipeline.outputType();
             return new FlowState(renderTypeRefName(encOut), encOut.streaming());
         }
 
-        boolean outStreaming = convergedStreaming != null ? convergedStreaming : inState.streaming();
+        boolean emittedSteps = (stepsOut.size() + deferredTailRecurses.size()) > stepsBeforeMatch;
+        Optional<String> preservedCarrier = emittedSteps
+            ? Optional.empty()
+            : inState.carrierUnion().or(() -> carriedOver.isEmpty() ? Optional.of(union.name()) : Optional.empty());
+
         if (match.explicitTargetUnion().isPresent()) {
             TypeRef explicitTarget = match.explicitTargetUnion().orElseThrow();
             String targetUnion = renderTypeRefName(explicitTarget);
-            validateAllFitUnion(match.span(), armOutputTypes, targetUnion);
-            return mergeProducedFlow(carriedOver, targetUnion, explicitTarget.streaming() || outStreaming);
+            validateAllFitUnion(match.span(), armOutputShapes.keySet(), targetUnion);
+            Boolean convergedArmStreaming = null;
+            for (boolean armStream : armOutputShapes.values()) {
+                convergedArmStreaming = mergeStreaming(convergedArmStreaming, armStream, match.span());
+            }
+            boolean outStreaming = explicitTarget.streaming()
+                || (convergedArmStreaming != null ? convergedArmStreaming : matchInStreaming);
+            FlowState merged = mergeProducedFlow(carriedOver, targetUnion, outStreaming, match.span());
+            if (preservedCarrier.isPresent() && carriedOver.isEmpty()) {
+                return new FlowState(merged.typeName(), merged.streaming(), merged.liveTypeShapes(), preservedCarrier);
+            }
+            return merged;
         }
 
-        Set<String> mergedOutputs = new LinkedHashSet<>(carriedOver);
-        mergedOutputs.addAll(armOutputTypes);
-        if (mergedOutputs.size() == 1) {
-            return new FlowState(mergedOutputs.iterator().next(), outStreaming);
+        Map<String, Boolean> mergedShapes = new LinkedHashMap<>(carriedOver);
+        for (var entry : armOutputShapes.entrySet()) {
+            recordLiveShape(mergedShapes, entry.getKey(), entry.getValue(), match.span());
+        }
+        if (mergedShapes.size() == 1) {
+            var only = mergedShapes.entrySet().iterator().next();
+            return new FlowState(only.getKey(), only.getValue(), mergedShapes, preservedCarrier);
         }
         if (targetUnionOpt.isPresent()) {
             String targetUnion = targetUnionOpt.orElseThrow();
             Set<String> targetVariants = unionVariantPayloads(targetUnion);
-            boolean allFit = mergedOutputs.stream().allMatch(t -> t.equals(targetUnion) || targetVariants.contains(t));
+            boolean allFit = mergedShapes.keySet().stream().allMatch(t -> t.equals(targetUnion) || targetVariants.contains(t));
             if (allFit) {
-                return new FlowState(targetUnion, outStreaming);
+                Boolean converged = null;
+                for (boolean s : mergedShapes.values()) {
+                    converged = mergeStreaming(converged, s, match.span());
+                }
+                boolean outStreaming = converged != null ? converged : matchInStreaming;
+                return new FlowState(targetUnion, outStreaming, Map.of(targetUnion, outStreaming), preservedCarrier);
             }
         }
+        var firstEntry = mergedShapes.entrySet().iterator().next();
+        FlowState multiState = new FlowState(firstEntry.getKey(), firstEntry.getValue(), mergedShapes, preservedCarrier);
         if (!isLastStage && nextExpected.isPresent()
-            && matchesIncomingFlow(
-                nextExpected.orElseThrow().typeName(),
-                new FlowState(mergedOutputs.iterator().next(), outStreaming, mergedOutputs))) {
-            return new FlowState(mergedOutputs.iterator().next(), outStreaming, mergedOutputs);
+            && matchesIncomingFlow(nextExpected.orElseThrow().typeName(), multiState)) {
+            return multiState;
         }
         if (targetUnionOpt.isPresent()) {
             String targetUnion = targetUnionOpt.orElseThrow();
-            validateAllFitUnion(match.span(), mergedOutputs, targetUnion);
-            return new FlowState(targetUnion, outStreaming);
+            validateAllFitUnion(match.span(), mergedShapes.keySet(), targetUnion);
+            Boolean converged = null;
+            for (boolean s : mergedShapes.values()) {
+                converged = mergeStreaming(converged, s, match.span());
+            }
+            boolean outStreaming = converged != null ? converged : matchInStreaming;
+            return new FlowState(targetUnion, outStreaming, Map.of(targetUnion, outStreaming), preservedCarrier);
         }
         throw new TplDiagnosticException(match.span(),
-            "Heterogeneous match arm output types " + mergedOutputs
+            "Heterogeneous match arm output types " + mergedShapes.keySet()
                 + " require an explicit target union (e.g. 'match " + union.name()
                 + " to TargetUnion') so wire identity stays explicit");
     }
@@ -1772,6 +1884,26 @@ public final class TplV3Lowerer {
         }
         for (UnionVariantDecl v : union.variants()) {
             if (renderTypeRefName(v.payloadType()).equals(candidateType)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isAssignableToUnion(String candidateType, String possibleUnionName) {
+        return isAssignableToUnion(candidateType, possibleUnionName, new LinkedHashSet<>());
+    }
+
+    private boolean isAssignableToUnion(String candidateType, String possibleUnionName, Set<String> visited) {
+        if (!visited.add(possibleUnionName)) {
+            return false;
+        }
+        if (!(typesByName.get(possibleUnionName) instanceof UnionDecl union)) {
+            return false;
+        }
+        for (UnionVariantDecl v : union.variants()) {
+            String payload = renderTypeRefName(v.payloadType());
+            if (payload.equals(candidateType) || isAssignableToUnion(candidateType, payload, visited)) {
                 return true;
             }
         }
