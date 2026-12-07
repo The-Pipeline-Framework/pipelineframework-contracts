@@ -94,6 +94,8 @@ public final class PipelineJson {
             .addMixIn(ConnectorProviderId.class, ConnectorProviderIdMixin.class)
             .addMixIn(org.pipelineframework.orchestrator.release.PipelineContractDescriptor.class,
                 PipelineContractDescriptorMixin.class)
+            .addMixIn(org.pipelineframework.orchestrator.PipelineBundleStepDescriptor.class,
+                PipelineBundleStepDescriptorMixin.class)
             .addModule(protobufModule)
             .addModule(pathModule)
             .addModule(binaryTreeModule)
@@ -108,6 +110,14 @@ public final class PipelineJson {
     private abstract static class PipelineReleaseDescriptorMixin {
         @JsonInclude(JsonInclude.Include.NON_NULL)
         abstract org.pipelineframework.orchestrator.release.PipelineReleaseDeployment deployment();
+    }
+
+    private abstract static class PipelineBundleStepDescriptorMixin {
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        abstract java.util.Map<String, Object> inlineExpression();
+
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        abstract java.util.Map<String, Object> parallel();
     }
 
     private abstract static class PipelineContractDescriptorMixin {

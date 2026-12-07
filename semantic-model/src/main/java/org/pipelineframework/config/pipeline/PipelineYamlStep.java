@@ -61,7 +61,9 @@ public record PipelineYamlStep(
     java.util.Optional<java.time.Duration> negativeCacheTtl,
     java.util.Map<String, PipelineYamlCallable> callables,
     java.util.Optional<PipelineYamlDynamicOperation> dynamicOperation,
-    java.util.Optional<PipelineStepPaging> paging
+    java.util.Optional<PipelineStepPaging> paging,
+    java.util.Optional<org.pipelineframework.config.expression.InlineStepContract> inlineExpression,
+    java.util.Optional<org.pipelineframework.config.parallel.ParallelForkJoinContract> parallel
 ) {
     public PipelineYamlStep {
         kind = kind == null || kind.isBlank() ? "internal" : kind;
@@ -77,6 +79,27 @@ public record PipelineYamlStep(
         callables = callables == null ? java.util.Map.of() : java.util.Map.copyOf(callables);
         dynamicOperation = java.util.Objects.requireNonNull(dynamicOperation, "dynamic operation must not be null");
         paging = java.util.Objects.requireNonNull(paging, "paging must not be null");
+        inlineExpression = java.util.Objects.requireNonNull(inlineExpression, "inlineExpression must not be null");
+        parallel = java.util.Objects.requireNonNull(parallel, "parallel must not be null");
+    }
+
+    /** Existing constructor shape for steps without inline expressions or parallel fork-join. */
+    public PipelineYamlStep(
+        String name, String kind, String cardinality, String inputType, String inboundMapper,
+        String outputType, String outboundMapper, String timeout, java.util.List<String> idempotencyKeyFields,
+        PipelineYamlAwaitConfig awaitConfig, String command, String commandIdGenerator, String duplicatePolicy,
+        java.util.Map<String, Object> commandConfig, String queryId, PipelineYamlQueryCapture queryCapture,
+        java.util.List<String> accepts, boolean terminal,
+        java.util.Optional<PipelineYamlOperationSelection> operationSelection,
+        java.util.Optional<java.time.Duration> negativeCacheTtl,
+        java.util.Map<String, PipelineYamlCallable> callables,
+        java.util.Optional<PipelineYamlDynamicOperation> dynamicOperation,
+        java.util.Optional<PipelineStepPaging> paging
+    ) {
+        this(name, kind, cardinality, inputType, inboundMapper, outputType, outboundMapper, timeout,
+            idempotencyKeyFields, awaitConfig, command, commandIdGenerator, duplicatePolicy, commandConfig,
+            queryId, queryCapture, accepts, terminal, operationSelection, negativeCacheTtl, callables,
+            dynamicOperation, paging, java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     /** Existing constructor shape for steps that do not declare paging. */
