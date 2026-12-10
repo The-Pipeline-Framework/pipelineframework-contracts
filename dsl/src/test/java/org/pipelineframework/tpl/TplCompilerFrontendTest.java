@@ -56,7 +56,9 @@ class TplCompilerFrontendTest {
             """;
         var loader = new PipelineYamlConfigLoader();
         for (String source : List.of(program, "runtime (layout = monolith)\n" + program,
-            "runtime(layout = monolith)\n" + program)) {
+            "runtime(layout = monolith)\n" + program,
+            "runtime (layout = monolith) // note: x\n" + program,
+            "runtime(layout = monolith)// note: x\n" + program)) {
             assertEquals("com.example", loader.load(new java.io.StringReader(source)).basePackage());
             assertEquals("com.example", loader.load(new java.io.ByteArrayInputStream(
                 source.getBytes(java.nio.charset.StandardCharsets.UTF_8))).basePackage());
@@ -64,6 +66,10 @@ class TplCompilerFrontendTest {
         var documents = new org.pipelineframework.config.pipeline.PipelineYamlDocumentLoader();
         assertEquals(Map.of("runtime", Map.of("layout", "monolith")),
             documents.load(new java.io.StringReader("runtime: {layout: monolith}\n")));
+        assertEquals(Map.of("runtime(a)", "b"),
+            documents.load(new java.io.StringReader("runtime(a): b\n")));
+        assertEquals(Map.of("runtime(a)//key", "b"),
+            documents.load(new java.io.StringReader("runtime(a)//key: b\n")));
     }
 
     @Test
