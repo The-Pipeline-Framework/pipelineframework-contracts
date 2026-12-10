@@ -63,8 +63,23 @@ class PersistenceProviderBatchDefaultTest {
     }
 
     @Test
-    void defaultSupportsBatchIsFalse() {
-        assertFalse(new RecordingProvider().supportsBatch());
+    void defaultSupportsBatchAndNativeIgnoreUpsertAreFalse() {
+        RecordingProvider provider = new RecordingProvider();
+        assertFalse(provider.supportsBatch());
+        assertFalse(provider.supportsNativeIgnore());
+        assertFalse(provider.supportsNativeUpsert());
+    }
+
+    @Test
+    void defaultPersistBatchIgnoreDelegatesToPersistInOrder() {
+        RecordingProvider provider = new RecordingProvider();
+
+        assertTrue(provider.persistBatchIgnore(List.of()).await().indefinitely().isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> provider.persistBatchIgnore(null).await().indefinitely());
+
+        List<String> result = provider.persistBatchIgnore(List.of("a", "b")).await().indefinitely();
+        assertEquals(List.of("a", "b"), result);
+        assertEquals(List.of("a", "b"), provider.persisted);
     }
 
     @Test
