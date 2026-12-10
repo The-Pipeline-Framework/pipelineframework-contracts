@@ -55,7 +55,8 @@ class TplCompilerFrontendTest {
               process Input
             """;
         var loader = new PipelineYamlConfigLoader();
-        for (String source : List.of(program, "runtime (layout = monolith)\n" + program)) {
+        for (String source : List.of(program, "runtime (layout = monolith)\n" + program,
+            "runtime(layout = monolith)\n" + program)) {
             assertEquals("com.example", loader.load(new java.io.StringReader(source)).basePackage());
             assertEquals("com.example", loader.load(new java.io.ByteArrayInputStream(
                 source.getBytes(java.nio.charset.StandardCharsets.UTF_8))).basePackage());
