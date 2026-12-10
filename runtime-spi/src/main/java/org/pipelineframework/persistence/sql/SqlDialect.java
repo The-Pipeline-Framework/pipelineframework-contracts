@@ -69,6 +69,27 @@ public interface SqlDialect {
     String upsertSql(SqlTableSpec table, boolean positionalParameters);
 
     /**
+     * Reports whether {@link #insertIgnoreSql(SqlTableSpec, boolean)} safely targets the table's
+     * primary key exclusively without suppressing secondary unique, check, foreign-key, or data
+     * errors.
+     *
+     * @return {@code true} only when native primary-key-targeted ignore is safe for direct batch execution
+     */
+    default boolean supportsPrimaryKeyTargetedIgnore() {
+        return false;
+    }
+
+    /**
+     * Reports whether {@link #upsertSql(SqlTableSpec, boolean)} targets the table's primary key
+     * exclusively rather than matching arbitrary secondary unique constraints.
+     *
+     * @return {@code true} only when native primary-key-targeted upsert is safe for direct batch execution
+     */
+    default boolean supportsPrimaryKeyTargetedUpsert() {
+        return false;
+    }
+
+    /**
      * Renders an idempotent {@code CREATE TABLE IF NOT EXISTS ...} DDL statement for {@code table}.
      *
      * @param table validated table specification

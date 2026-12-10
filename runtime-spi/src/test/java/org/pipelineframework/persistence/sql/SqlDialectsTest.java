@@ -84,6 +84,8 @@ class SqlDialectsTest {
                 + "\"csv_id\" = EXCLUDED.\"csv_id\", \"amount\" = EXCLUDED.\"amount\", \"currency\" = EXCLUDED.\"currency\"",
             SqlDialects.POSTGRESQL.upsertSql(PAYMENT_TABLE, true));
 
+        assertTrue(SqlDialects.POSTGRESQL.supportsPrimaryKeyTargetedIgnore());
+        assertTrue(SqlDialects.POSTGRESQL.supportsPrimaryKeyTargetedUpsert());
         String ddl = SqlDialects.POSTGRESQL.createTableDdl(PAYMENT_TABLE);
         assertTrue(ddl.contains("CREATE TABLE IF NOT EXISTS \"payment_record\""));
         assertTrue(ddl.contains("\"id\" UUID NOT NULL"));
@@ -105,15 +107,19 @@ class SqlDialectsTest {
     }
 
     @Test
-    void mysqlDialectUsesNoOpPrimaryKeyUpdateInsteadOfInsertIgnore() {
-        Optional<String> ignoreSql = SqlDialects.MYSQL.insertIgnoreSql(PAYMENT_TABLE, false);
-        assertTrue(ignoreSql.isPresent());
-        assertFalse(ignoreSql.get().contains("INSERT IGNORE"));
-        assertTrue(ignoreSql.get().endsWith("ON DUPLICATE KEY UPDATE `id` = `id`"));
+    void mysqlDialectDeclinesUntargetedIgnoreAndPrimaryKeyOnlyUpsert() {
+        assertFalse(SqlDialects.MYSQL.supportsPrimaryKeyTargetedIgnore());
+        assertFalse(SqlDialects.MYSQL.supportsPrimaryKeyTargetedUpsert());
+        assertTrue(SqlDialects.MYSQL.insertIgnoreSql(PAYMENT_TABLE, false).isEmpty());
+        String upsert = SqlDialects.MYSQL.upsertSql(PAYMENT_TABLE, false);
+        assertFalse(upsert.contains("INSERT IGNORE"));
+        assertTrue(upsert.contains("ON DUPLICATE KEY UPDATE"));
     }
 
     @Test
-    void h2DialectDeclinesUnsafeNativeIgnoreAndGeneratesMergeUpsert() {
+    void h2DialectDeclinesUnsafeNativeIgnoreAndGeneratesPrimaryKeyTargetedMergeUpsert() {
+        assertFalse(SqlDialects.H2.supportsPrimaryKeyTargetedIgnore());
+        assertTrue(SqlDialects.H2.supportsPrimaryKeyTargetedUpsert());
         assertTrue(SqlDialects.H2.insertIgnoreSql(PAYMENT_TABLE, false).isEmpty());
         assertEquals(
             "MERGE INTO \"payment_record\" (\"id\", \"csv_id\", \"amount\", \"currency\") "

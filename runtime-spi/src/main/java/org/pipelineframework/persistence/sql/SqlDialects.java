@@ -84,6 +84,16 @@ public final class SqlDialects {
         }
 
         @Override
+        public boolean supportsPrimaryKeyTargetedIgnore() {
+            return true;
+        }
+
+        @Override
+        public boolean supportsPrimaryKeyTargetedUpsert() {
+            return true;
+        }
+
+        @Override
         public String insertSql(SqlTableSpec table, boolean positionalParameters) {
             return baseInsert(table, positionalParameters, '"');
         }
@@ -157,18 +167,18 @@ public final class SqlDialects {
 
         @Override
         public Optional<String> insertIgnoreSql(SqlTableSpec table, boolean positionalParameters) {
-            // Avoid MySQL INSERT IGNORE, which downgrades non-duplicate data/constraint errors to warnings.
-            String firstPk = table.primaryKeyColumns().getFirst().columnName();
-            return Optional.of(
-                baseInsert(table, false, '`')
-                    + " ON DUPLICATE KEY UPDATE `" + firstPk + "` = `" + firstPk + "`");
+            // Neither MySQL INSERT IGNORE (downgrades data errors to warnings) nor ON DUPLICATE KEY UPDATE
+            // (matches secondary UNIQUE indexes as well as PRIMARY KEY) provides safe primary-key-only ignore.
+            return Optional.empty();
         }
 
         @Override
         public String upsertSql(SqlTableSpec table, boolean positionalParameters) {
             List<SqlColumnSpec> nonKeys = table.nonKeyColumns();
             if (nonKeys.isEmpty()) {
-                return insertIgnoreSql(table, false).orElseThrow();
+                String firstPk = table.primaryKeyColumns().getFirst().columnName();
+                return baseInsert(table, false, '`')
+                    + " ON DUPLICATE KEY UPDATE `" + firstPk + "` = `" + firstPk + "`";
             }
             String updates = nonKeys.stream()
                 .map(col -> "`" + col.columnName() + "` = VALUES(`" + col.columnName() + "`)")
@@ -216,6 +226,11 @@ public final class SqlDialects {
         @Override
         public String name() {
             return "h2";
+        }
+
+        @Override
+        public boolean supportsPrimaryKeyTargetedUpsert() {
+            return true;
         }
 
         @Override
