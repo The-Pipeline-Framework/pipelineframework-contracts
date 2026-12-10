@@ -61,7 +61,7 @@ public final class PipelineYamlDocumentLoader {
     private static final Pattern TPL_USE_BLOCK_HEADER = Pattern.compile(
         "^use\\s+block\\s+\\S+");
     private static final Pattern TPL_OTHER_HEADER = Pattern.compile(
-        "^(?:module|app|import|bind|connector|source|publish|payload|representation|plugin|java|record|wrap|alias|union)\\s+[^:]");
+        "^(?:module|app|runtime|import|bind|connector|source|publish|payload|representation|plugin|java|record|wrap|alias|union)\\s+[^:]");
 
     /** Load a pipeline YAML or TPL document from a UTF-8 input stream, closing the stream after reading. */
     public Object load(InputStream inputStream) {

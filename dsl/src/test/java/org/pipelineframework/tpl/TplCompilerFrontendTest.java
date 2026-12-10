@@ -43,6 +43,58 @@ import static org.junit.jupiter.api.Assertions.*;
 class TplCompilerFrontendTest {
 
     @Test
+    void recognizesRuntimeFirstTplFromReaderAndInputStream() {
+        String program = """
+            module com.example
+            app "Standalone" via rest on function
+            record Input
+              value: string
+            record Output
+              value: string
+            pipeline of Output: main
+              process Input
+            """;
+        var loader = new PipelineYamlConfigLoader();
+        for (String source : List.of(program, "runtime (layout = monolith)\n" + program)) {
+            assertEquals("com.example", loader.load(new java.io.StringReader(source)).basePackage());
+            assertEquals("com.example", loader.load(new java.io.ByteArrayInputStream(
+                source.getBytes(java.nio.charset.StandardCharsets.UTF_8))).basePackage());
+        }
+        var documents = new org.pipelineframework.config.pipeline.PipelineYamlDocumentLoader();
+        assertEquals(Map.of("runtime", Map.of("layout", "monolith")),
+            documents.load(new java.io.StringReader("runtime: {layout: monolith}\n")));
+    }
+
+    @Test
+    void rejectsUnsupportedV3MapShapesBeforeGeneration(@TempDir Path tempDir) throws Exception {
+        Path config = tempDir.resolve("pipeline.yaml");
+        for (String field : List.of(
+            "[attributes, 'map<string, Value>']",
+            "[attributes, 'map<string, payload_ref>']",
+            "{name: attributes, type: 'map<string, string>', presence: optional}",
+            "{name: attributes, type: 'map<string, string>', nullability: nullable}",
+            "{name: attributes, repeated: 'map<string, string>'}")) {
+            Files.writeString(config, """
+                version: 3
+                appName: Map shapes
+                basePackage: com.example
+                transport: LOCAL
+                types:
+                  Input:
+                    fields:
+                      - %s
+                  Value:
+                    fields: [[value, string]]
+                steps:
+                  - {name: Read input, input: Input, output: Value, cardinality: ONE_TO_ONE}
+                """.formatted(field));
+            var failure = assertThrows(IllegalStateException.class, () -> new PipelineTemplateConfigLoader().load(config));
+            assertTrue(failure.getMessage().contains("unsupported v3 type expression")
+                || failure.getMessage().contains("must be required, non-null, and singular"), failure::getMessage);
+        }
+    }
+
+    @Test
     void parsesRootLayoutAndNormalizesStringMapFields(@TempDir Path tempDir) throws Exception {
         Path tpl = Files.writeString(tempDir.resolve("pipeline.tpl"), """
             module com.acme
@@ -111,6 +163,32 @@ class TplCompilerFrontendTest {
         assertEquals("HTTP2Response", TplNaming.toPascalCase("HTTP2Response"));
         assertEquals("S3bucket", TplNaming.toPascalCase("S3bucket"));
         assertEquals("ParseS3Bucket", TplNaming.toPascalCase("parse_s3_bucket"));
+        assertEquals("A2bcRecord", TplNaming.syntheticJoinRecordName("A2Bc"));
+        assertEquals("A2BcRecord", TplNaming.syntheticJoinRecordName("A2 Bc"));
+    }
+
+    @Test
+    void resolvesAnExplicitBindingUsingTheHistoricalDigitBoundarySpelling() {
+        String source = """
+            module com.example
+            app "Bindings" via local on compute
+            bind ProcessParseByodS3invocationService = java com.legacy.Parser
+            bind ProcessParseService = java com.legacy.GenericParser
+            record ByodS3Invocation
+              value: string
+            record Output
+              value: string
+            pipeline of Output: main
+              parse ByodS3Invocation
+            """;
+        var program = TplCompilerFrontend.compileString("pipeline.tpl", source);
+        var steps = (List<?>) program.document().get("steps");
+        assertEquals("com.legacy.Parser", ((Map<?, ?>) steps.getFirst()).get("service"));
+        var withCorrectedBinding = source.replace("record ByodS3Invocation",
+            "bind ProcessParseByodS3InvocationService = java com.example.CorrectedParser\nrecord ByodS3Invocation");
+        var corrected = TplCompilerFrontend.compileString("pipeline.tpl", withCorrectedBinding);
+        var correctedSteps = (List<?>) corrected.document().get("steps");
+        assertEquals("com.example.CorrectedParser", ((Map<?, ?>) correctedSteps.getFirst()).get("service"));
     }
 
     @Test
