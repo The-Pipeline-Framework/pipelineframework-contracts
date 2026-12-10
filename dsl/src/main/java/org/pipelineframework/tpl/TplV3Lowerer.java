@@ -1593,7 +1593,7 @@ public final class TplV3Lowerer {
             explicitJoinRecord = rec;
             syntheticJoin = false;
         } else {
-            joinTypeName = TplNaming.toPascalCase(stepName) + "Record";
+            joinTypeName = TplNaming.syntheticJoinRecordName(stepName);
             syntheticJoin = true;
         }
 

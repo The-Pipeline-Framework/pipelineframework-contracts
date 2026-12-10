@@ -60,6 +60,9 @@ public final class PipelineYamlDocumentLoader {
 
     private static final Pattern TPL_USE_BLOCK_HEADER = Pattern.compile(
         "^use\\s+block\\s+\\S+");
+    private static final Pattern TPL_RUNTIME_HEADER = Pattern.compile("^runtime\\s*\\(");
+    private static final Pattern TPL_RUNTIME_DECLARATION = Pattern.compile(
+        "^runtime\\s*\\(\\s*layout\\s*=\\s*[^()]+\\)$");
     private static final Pattern TPL_OTHER_HEADER = Pattern.compile(
         "^(?:module|app|import|bind|connector|source|publish|payload|representation|plugin|java|record|wrap|alias|union)\\s+[^:]");
 
@@ -133,6 +136,7 @@ public final class PipelineYamlDocumentLoader {
             return false;
         }
         return TPL_USE_BLOCK_HEADER.matcher(firstLine).find()
+            || TPL_RUNTIME_HEADER.matcher(firstLine).find()
             || TPL_OTHER_HEADER.matcher(firstLine).find();
     }
 
@@ -288,7 +292,8 @@ public final class PipelineYamlDocumentLoader {
                     break;
                 }
                 if (c == '/' && idx + 1 < n && source.charAt(idx + 1) == '/'
-                    && (idx == startIdx || Character.isWhitespace(source.charAt(idx - 1)))) {
+                    && (idx == startIdx || Character.isWhitespace(source.charAt(idx - 1))
+                        || TPL_RUNTIME_DECLARATION.matcher(out).matches())) {
                     break;
                 }
                 if (c == '/' && idx + 1 < n && source.charAt(idx + 1) == '*') {
