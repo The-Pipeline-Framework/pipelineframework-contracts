@@ -199,7 +199,8 @@ public final class TplNaming {
      * @return PascalCase string
      */
     public static String toPascalCase(String raw) {
-        List<String> words = splitWords(raw);
+        // Keep authored word boundaries after digits without changing display-name derivation.
+        List<String> words = splitWords(raw.replaceAll("(?<=\\p{Nd})(?=\\p{Lu})", " "));
         if (words.isEmpty()) {
             return raw;
         }

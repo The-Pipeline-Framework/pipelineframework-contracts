@@ -31,6 +31,8 @@ import org.pipelineframework.config.template.PipelineIdlStateResolver;
 import org.pipelineframework.config.template.PipelineTemplateConfig;
 import org.pipelineframework.config.template.PipelineTemplateConfigLoader;
 import org.pipelineframework.config.template.PipelineTemplateDialect;
+import org.pipelineframework.config.template.PipelineTemplateTypeDefinition;
+import org.pipelineframework.config.template.PipelineTemplateTypeReference;
 import org.pipelineframework.tpl.TplCompilerFrontend.TplCompilationResult;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -39,6 +41,38 @@ import static org.junit.jupiter.api.Assertions.*;
  * Requirements-first tests for The Pipeline Language ({@code .tpl}) frontend (ADR-0096).
  */
 class TplCompilerFrontendTest {
+
+    @Test
+    void parsesRootLayoutAndNormalizesStringMapFields(@TempDir Path tempDir) throws Exception {
+        Path tpl = Files.writeString(tempDir.resolve("pipeline.tpl"), """
+            module com.acme
+            app "Typed Function" via rest on function
+            runtime (layout = monolith)
+            record Input
+              attributes: map<string, string>
+              note?: string
+            record Output
+              summary: string
+            pipeline of Output: main
+              process Input
+            """);
+
+        assertEquals("monolith", TplCompilerFrontend.compile(tpl).rootAst().runtime().orElseThrow().layout());
+        var typeModel = new PipelineTemplateConfigLoader().load(tpl).typeModel();
+        var input = assertInstanceOf(PipelineTemplateTypeDefinition.RecordType.class,
+            typeModel.definition("Input").orElseThrow());
+        var map = assertInstanceOf(PipelineTemplateTypeReference.MapType.class, input.fields().getFirst().type());
+        assertEquals("string", map.keyType().name());
+        assertEquals("string", map.valueType().name());
+    }
+
+    @Test
+    void rejectsSegmentedAndDuplicateInlineLayoutDeclarations() {
+        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("pipeline.tpl",
+            "runtime (layout = pipeline-runtime)\n"));
+        assertThrows(TplDiagnosticException.class, () -> TplParser.parse("pipeline.tpl",
+            "runtime (layout = monolith)\nruntime (layout = modular)\n"));
+    }
 
     @Test
     void derivesCanonicalStepNamesAndConventionalServiceClasses() {
@@ -68,6 +102,15 @@ class TplCompilerFrontendTest {
             TplNaming.deriveVerbTypeStepName("process", "ApprovedPaymentStatus"));
         assertEquals("Finalize Restaurant Decision",
             TplNaming.deriveVerbTypeStepName("finalize", "RestaurantDecision"));
+    }
+
+    @Test
+    void preservesUppercaseTransitionsAfterDigitsInServiceNames() {
+        assertEquals("ProcessParseByodS3InvocationService",
+            TplNaming.conventionalServiceClassName("parse", "ByodS3Invocation"));
+        assertEquals("HTTP2Response", TplNaming.toPascalCase("HTTP2Response"));
+        assertEquals("S3bucket", TplNaming.toPascalCase("S3bucket"));
+        assertEquals("ParseS3Bucket", TplNaming.toPascalCase("parse_s3_bucket"));
     }
 
     @Test
