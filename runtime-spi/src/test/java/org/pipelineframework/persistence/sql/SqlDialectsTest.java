@@ -125,6 +125,12 @@ class SqlDialectsTest {
             "MERGE INTO \"payment_record\" (\"id\", \"csv_id\", \"amount\", \"currency\") "
                 + "KEY (\"id\") VALUES (?, ?, ?, ?)",
             SqlDialects.H2.upsertSql(PAYMENT_TABLE, false));
+        SqlTableSpec binaryTable = new SqlTableSpec(
+            "binary_snapshot",
+            List.of(
+                SqlColumnSpec.primaryKey("id", SqlColumnType.UUID),
+                SqlColumnSpec.column("payload", SqlColumnType.BYTEA, false)));
+        assertTrue(SqlDialects.H2.createTableDdl(binaryTable).contains("\"payload\" BLOB NOT NULL"));
     }
 
     @Test

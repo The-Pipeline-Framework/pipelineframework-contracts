@@ -282,7 +282,7 @@ public final class SqlDialects {
                 case TIMESTAMP_TZ -> "TIMESTAMP WITH TIME ZONE";
                 case TIMESTAMP -> "TIMESTAMP";
                 case DATE -> "DATE";
-                case BYTEA -> "VARBINARY";
+                case BYTEA -> "BLOB";
                 case JSONB -> "JSON";
             };
         }
