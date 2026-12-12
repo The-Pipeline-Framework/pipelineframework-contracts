@@ -143,7 +143,7 @@ public final class SqlDialects {
                 case INTEGER -> "INTEGER";
                 case BIGINT -> "BIGINT";
                 case DOUBLE -> "DOUBLE PRECISION";
-                case DECIMAL -> "NUMERIC(38, 6)";
+                case DECIMAL -> "NUMERIC";
                 case TIMESTAMP_TZ -> "TIMESTAMPTZ";
                 case TIMESTAMP -> "TIMESTAMP";
                 case DATE -> "DATE";
@@ -206,7 +206,9 @@ public final class SqlDialects {
                 case VARCHAR -> col.length() > 0
                     ? "VARCHAR(" + col.length() + ")"
                     : (col.primaryKey() ? "VARCHAR(255)" : "TEXT");
-                case TEXT -> "TEXT";
+                case TEXT -> col.primaryKey()
+                    ? (col.length() > 0 ? "VARCHAR(" + col.length() + ")" : "VARCHAR(255)")
+                    : "TEXT";
                 case BOOLEAN -> "BOOLEAN";
                 case SMALLINT -> "SMALLINT";
                 case INTEGER -> "INT";
@@ -215,7 +217,17 @@ public final class SqlDialects {
                 case DECIMAL -> "DECIMAL(38, 6)";
                 case TIMESTAMP_TZ, TIMESTAMP -> "TIMESTAMP(6)";
                 case DATE -> "DATE";
-                case BYTEA -> "LONGBLOB";
+                case BYTEA -> {
+                    if (col.primaryKey()) {
+                        if (col.length() > 0) {
+                            yield "VARBINARY(" + col.length() + ")";
+                        }
+                        throw new IllegalArgumentException(
+                            "MySQL primary-key BYTEA column '" + col.columnName()
+                                + "' requires an explicit length (for example @SnapshotColumn(length = 32)).");
+                    }
+                    yield "LONGBLOB";
+                }
                 case JSONB -> "JSON";
             };
         }
@@ -272,7 +284,9 @@ public final class SqlDialects {
             return switch (col.sqlType()) {
                 case UUID -> "UUID";
                 case VARCHAR -> col.length() > 0 ? "VARCHAR(" + col.length() + ")" : "TEXT";
-                case TEXT -> "CLOB";
+                case TEXT -> col.primaryKey()
+                    ? (col.length() > 0 ? "VARCHAR(" + col.length() + ")" : "VARCHAR")
+                    : "CLOB";
                 case BOOLEAN -> "BOOLEAN";
                 case SMALLINT -> "SMALLINT";
                 case INTEGER -> "INTEGER";
@@ -282,7 +296,9 @@ public final class SqlDialects {
                 case TIMESTAMP_TZ -> "TIMESTAMP WITH TIME ZONE";
                 case TIMESTAMP -> "TIMESTAMP";
                 case DATE -> "DATE";
-                case BYTEA -> "BLOB";
+                case BYTEA -> col.primaryKey()
+                    ? "VARBINARY(" + (col.length() > 0 ? col.length() : 1024) + ")"
+                    : "BLOB";
                 case JSONB -> "JSON";
             };
         }

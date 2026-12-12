@@ -19,10 +19,10 @@ loading a Quarkus or Spring runtime implementation.
 - Keep runtime hosts, worker implementations, Connector/provider implementations, resolved secrets, tenant policy,
   and deployment wiring outside this repository.
 - `pipelineframework-api` owns authored compiler discovery surfaces, including `@PipelineStep` and zero-ORM persistence
-  annotations/codecs (`@SnapshotTable`, `@SnapshotId`, `@SnapshotColumn`, `ColumnCodec`); compiler discovery and
-  persistence contracts must not depend on Quarkus, Hibernate, or `jakarta.persistence`.
+  annotations (`@SnapshotTable`, `@SnapshotId`, `@SnapshotColumn`); compiler discovery and persistence contracts must
+  not depend on Quarkus, Hibernate, or `jakarta.persistence`.
 - `pipelineframework-runtime-spi` owns the portable SQL snapshot SPI (`SnapshotSqlAdapter`, `SqlDialect`,
-  `SqlDialects`, `SqlTableSpec`, `SqlParameterSink`) with zero ORM or Vert.x client dependencies.
+  `SqlDialects`, `SqlTableSpec`, `SqlParameterSink`, `ColumnCodec`) with zero ORM or Vert.x client dependencies.
 - Preserve serialized/protocol compatibility deliberately. Java source compatibility is insufficient when durable
   values or execution envelopes cross process or release boundaries.
 - Do not add source mirrors or fallbacks for another TPF repository. Consumers use released artifacts.

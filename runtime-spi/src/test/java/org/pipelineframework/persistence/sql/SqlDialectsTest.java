@@ -131,6 +131,26 @@ class SqlDialectsTest {
                 SqlColumnSpec.primaryKey("id", SqlColumnType.UUID),
                 SqlColumnSpec.column("payload", SqlColumnType.BYTEA, false)));
         assertTrue(SqlDialects.H2.createTableDdl(binaryTable).contains("\"payload\" BLOB NOT NULL"));
+
+        SqlTableSpec binaryPkTable = new SqlTableSpec(
+            "binary_pk_snapshot",
+            List.of(
+                SqlColumnSpec.primaryKey("id", SqlColumnType.BYTEA),
+                SqlColumnSpec.primaryKey("label", SqlColumnType.TEXT)));
+        String h2PkDdl = SqlDialects.H2.createTableDdl(binaryPkTable);
+        assertTrue(h2PkDdl.contains("\"id\" VARBINARY(1024) NOT NULL"));
+        assertTrue(h2PkDdl.contains("\"label\" VARCHAR NOT NULL"));
+        assertThrows(IllegalArgumentException.class, () -> SqlDialects.MYSQL.createTableDdl(binaryPkTable));
+
+        SqlTableSpec sizedMysqlBinaryPk = new SqlTableSpec(
+            "sized_binary_pk",
+            List.of(
+                new SqlColumnSpec("id", SqlColumnType.BYTEA, true, false, 32),
+                SqlColumnSpec.primaryKey("label", SqlColumnType.TEXT)));
+        String mysqlPkDdl = SqlDialects.MYSQL.createTableDdl(sizedMysqlBinaryPk);
+        assertTrue(mysqlPkDdl.contains("`id` VARBINARY(32) NOT NULL"));
+        assertTrue(mysqlPkDdl.contains("`label` VARCHAR(255) NOT NULL"));
+        assertTrue(SqlDialects.POSTGRESQL.createTableDdl(PAYMENT_TABLE).contains("\"amount\" NUMERIC NOT NULL"));
     }
 
     @Test
