@@ -57,6 +57,65 @@ public interface PersistenceProvider<T> {
     }
 
     /**
+     * Indicates whether this provider supports native primary-key-targeted duplicate-key ignore
+     * semantics (for example PostgreSQL {@code INSERT ... ON CONFLICT (<pk>) DO NOTHING}) via
+     * {@link #persistIgnore(Object)} and {@link #persistBatchIgnore(List)} without suppressing
+     * non-primary-key constraint violations.
+     *
+     * @return {@code true} when native primary-key duplicate ignore is implemented
+     */
+    default boolean supportsNativeIgnore() {
+        return false;
+    }
+
+    /**
+     * Indicates whether this provider supports native single-round-trip upsert semantics (for
+     * example PostgreSQL {@code INSERT ... ON CONFLICT (<pk>) DO UPDATE}) directly via
+     * {@link #persistOrUpdate(Object)} and {@link #persistOrUpdateBatch(List)} without first
+     * attempting an {@code INSERT} and rolling back on conflict.
+     *
+     * @return {@code true} when native upsert can be invoked directly on the first attempt
+     */
+    default boolean supportsNativeUpsert() {
+        return false;
+    }
+
+    /**
+     * Persist an entity while ignoring duplicate primary-key conflicts when supported natively.
+     *
+     * <p>Default implementation delegates to {@link #persist(Object)} so non-SQL providers retain
+     * existing exception-based duplicate-key handling.</p>
+     *
+     * @param entity the entity to persist
+     * @return a Uni that completes with the entity
+     */
+    default Uni<T> persistIgnore(T entity) {
+        return persist(entity);
+    }
+
+    /**
+     * Persist a batch of entities while ignoring duplicate primary-key conflicts inside a single
+     * transactional boundary when supported natively.
+     *
+     * <p>Default implementation delegates sequentially to {@link #persistIgnore(Object)}.</p>
+     *
+     * @param entities non-null list of entities to persist
+     * @return a Uni emitting an unmodifiable list of entities in input order once writes complete
+     */
+    default Uni<List<T>> persistBatchIgnore(List<T> entities) {
+        if (entities == null) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a null entity batch"));
+        }
+        if (entities.isEmpty()) {
+            return Uni.createFrom().item(List.of());
+        }
+        return Multi.createFrom().iterable(entities)
+            .onItem().transformToUniAndConcatenate(this::persistIgnore)
+            .collect().asList()
+            .onItem().transform(List::copyOf);
+    }
+
+    /**
      * Indicates whether this provider supports native multi-entity batch persistence inside a single
      * transactional boundary via {@link #persistBatch(List)} and {@link #persistOrUpdateBatch(List)}.
      *
