@@ -40,6 +40,7 @@ public final class TplAst {
         SourceSpan span,
         Optional<String> modulePackage,
         Optional<AppDecl> app,
+        Optional<RuntimeDecl> runtime,
         List<ImportDecl> imports,
         List<JavaBindDecl> javaBindings,
         List<ConnectorDecl> connectors,
@@ -57,6 +58,7 @@ public final class TplAst {
             Objects.requireNonNull(span, "span");
             Objects.requireNonNull(modulePackage, "modulePackage");
             Objects.requireNonNull(app, "app");
+            Objects.requireNonNull(runtime, "runtime");
             imports = List.copyOf(imports);
             javaBindings = List.copyOf(javaBindings);
             connectors = List.copyOf(connectors);
@@ -77,6 +79,10 @@ public final class TplAst {
         Optional<String> platform,
         SourceSpan span
     ) {
+    }
+
+    /** Application-level placement defaults. */
+    public record RuntimeDecl(String layout, SourceSpan span) {
     }
 
     public record ImportDecl(String relativePath, SourceSpan span) {

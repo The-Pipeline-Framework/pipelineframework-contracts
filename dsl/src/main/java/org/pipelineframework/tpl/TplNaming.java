@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.function.UnaryOperator;
 
 /**
  * Canonical step-name and conventional Java service-class derivation rules for {@code .tpl},
@@ -108,10 +109,13 @@ public final class TplNaming {
         Objects.requireNonNull(verb, "verb must not be null");
         Objects.requireNonNull(inputTypeName, "inputTypeName must not be null");
         String simpleType = toPascalCase(extractSimpleTypeName(inputTypeName));
-        if ("process".equalsIgnoreCase(verb.trim())) {
+        return conventionalServiceClassName(toPascalCase(verb), simpleType, "process".equalsIgnoreCase(verb.trim()));
+    }
+
+    private static String conventionalServiceClassName(String pascalVerb, String simpleType, boolean isProcess) {
+        if (isProcess) {
             return "Process" + simpleType + "Service";
         }
-        String pascalVerb = toPascalCase(verb);
         if (pascalVerb.endsWith(simpleType)) {
             return "Process" + pascalVerb + "Service";
         }
@@ -148,31 +152,43 @@ public final class TplNaming {
         Objects.requireNonNull(verb, "verb must not be null");
         Objects.requireNonNull(inputTypeName, "inputTypeName must not be null");
         Objects.requireNonNull(outputTypeName, "outputTypeName must not be null");
-        String pascalVerb = toPascalCase(verb);
-        String inSimple = toPascalCase(extractSimpleTypeName(inputTypeName));
-        String outSimple = toPascalCase(extractSimpleTypeName(outputTypeName));
-        boolean isProcess = "process".equalsIgnoreCase(verb.trim());
-
+        List<String> preferred = serviceCandidates(verb, inputTypeName, outputTypeName, TplNaming::toPascalCase);
+        List<String> legacy = serviceCandidates(verb, inputTypeName, outputTypeName, TplNaming::legacyPascalCase);
         java.util.LinkedHashSet<String> candidates = new java.util.LinkedHashSet<>();
-        candidates.add(conventionalServiceClassName(verb, inputTypeName));
+        for (int i = 0; i < preferred.size(); i++) {
+            candidates.add(preferred.get(i));
+            // Preserve binding specificity when the historical spelling differs at this rank.
+            candidates.add(legacy.get(i));
+        }
+        return List.copyOf(candidates);
+    }
+
+    private static List<String> serviceCandidates(String verb, String inputTypeName, String outputTypeName,
+                                                  UnaryOperator<String> pascalCase) {
+        List<String> candidates = new ArrayList<>();
+        String pascalVerb = pascalCase.apply(verb);
+        String inSimple = pascalCase.apply(extractSimpleTypeName(inputTypeName));
+        String outSimple = pascalCase.apply(extractSimpleTypeName(outputTypeName));
+        boolean isProcess = "process".equalsIgnoreCase(verb.trim());
+        candidates.add(conventionalServiceClassName(pascalVerb, inSimple, isProcess));
         if (!isProcess) {
             candidates.add(pascalVerb.endsWith(inSimple) ? pascalVerb + "Service" : pascalVerb + inSimple + "Service");
             candidates.add(pascalVerb.endsWith(inSimple) ? pascalVerb + "Step" : pascalVerb + inSimple + "Step");
             candidates.add(pascalVerb.endsWith(inSimple) ? pascalVerb : pascalVerb + inSimple);
         }
-        candidates.add(conventionalServiceClassName(verb, outputTypeName));
+        candidates.add(conventionalServiceClassName(pascalVerb, outSimple, isProcess));
         if (!isProcess) {
             candidates.add(pascalVerb.endsWith(outSimple) ? pascalVerb + "Service" : pascalVerb + outSimple + "Service");
             candidates.add(pascalVerb.endsWith(outSimple) ? pascalVerb + "Step" : pascalVerb + outSimple + "Step");
             candidates.add(pascalVerb.endsWith(outSimple) ? pascalVerb : pascalVerb + outSimple);
         }
-        candidates.add(verbOnlyServiceClassName(verb));
+        candidates.add("Process" + pascalVerb + "Service");
         if (!isProcess) {
             candidates.add(pascalVerb + "Service");
             candidates.add(pascalVerb + "Step");
             candidates.add(pascalVerb);
         }
-        return List.copyOf(candidates);
+        return candidates;
     }
 
     /**
@@ -199,6 +215,14 @@ public final class TplNaming {
      * @return PascalCase string
      */
     public static String toPascalCase(String raw) {
+        return legacyPascalCase(raw.replaceAll("(?<=\\p{Nd})(?=\\p{Lu})", " "));
+    }
+
+    static String syntheticJoinRecordName(String stepName) {
+        return legacyPascalCase(stepName) + "Record";
+    }
+
+    private static String legacyPascalCase(String raw) {
         List<String> words = splitWords(raw);
         if (words.isEmpty()) {
             return raw;

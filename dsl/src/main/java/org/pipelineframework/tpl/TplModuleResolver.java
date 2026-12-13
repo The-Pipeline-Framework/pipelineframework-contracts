@@ -200,6 +200,10 @@ public final class TplModuleResolver {
             }
 
             if (kind == SourceManifest.EntryKind.IMPORT) {
+                if (resolved.runtime().isPresent()) {
+                    throw new TplDiagnosticException(resolved.runtime().orElseThrow().span(),
+                        "Imported TPL module '" + relative + "' must not declare 'runtime'");
+                }
                 if (resolved.app().isPresent()) {
                     throw new TplDiagnosticException(resolved.app().orElseThrow().span(),
                         "Imported TPL module '" + relative + "' must not declare 'app'");
@@ -297,7 +301,7 @@ public final class TplModuleResolver {
             .map(p -> resolvePipeline(p, baseDir))
             .toList();
         return new TplFile(
-            file.resource(), file.span(), file.modulePackage(), file.app(), file.imports(), file.javaBindings(),
+            file.resource(), file.span(), file.modulePackage(), file.app(), file.runtime(), file.imports(), file.javaBindings(),
             resolvedConnectors, resolvedSources, resolvedPublishes, resolvedHttpPayloads, resolvedRepresentations,
             resolvedPlugins, resolvedBlocks, resolvedTypes, resolvedPipelines);
     }

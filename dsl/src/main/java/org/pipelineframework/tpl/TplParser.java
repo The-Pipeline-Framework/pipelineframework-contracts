@@ -61,6 +61,7 @@ public final class TplParser {
         SourceSpan startSpan = current().span();
         Optional<String> modulePackage = Optional.empty();
         Optional<AppDecl> app = Optional.empty();
+        Optional<RuntimeDecl> runtime = Optional.empty();
         List<ImportDecl> imports = new ArrayList<>();
         List<JavaBindDecl> javaBindings = new ArrayList<>();
         List<ConnectorDecl> connectors = new ArrayList<>();
@@ -91,6 +92,11 @@ public final class TplParser {
                     throw error(head, "Duplicate 'app' declaration");
                 }
                 app = Optional.of(parseAppDecl());
+            } else if (head.isWord("runtime")) {
+                if (runtime.isPresent()) {
+                    throw error(head, "Duplicate 'runtime' declaration");
+                }
+                runtime = Optional.of(parseRuntimeDecl());
             } else if (head.isWord("import")) {
                 advance();
                 if (current().isWord("java")) {
@@ -125,7 +131,7 @@ public final class TplParser {
                 pipelines.add(parsePipelineDecl());
             } else {
                 throw error(head, "Unexpected top-level token '" + head.text()
-                    + "' (expected module, app, import, bind, connector, source, publish, payload, representation, plugin, use, java, record, wrap, alias, union, or pipeline)");
+                    + "' (expected module, app, runtime, import, bind, connector, source, publish, payload, representation, plugin, use, java, record, wrap, alias, union, or pipeline)");
             }
         }
 
@@ -135,6 +141,7 @@ public final class TplParser {
             startSpan.through(endSpan),
             modulePackage,
             app,
+            runtime,
             imports,
             javaBindings,
             connectors,
@@ -146,6 +153,20 @@ public final class TplParser {
             blockUses,
             types,
             pipelines);
+    }
+
+    private RuntimeDecl parseRuntimeDecl() {
+        TplToken declaration = expectWord("runtime");
+        expect(Kind.LPAREN, "'('");
+        expectWord("layout");
+        expect(Kind.EQUALS, "'='");
+        TplToken layout = expect(Kind.IDENT, "runtime layout (monolith or modular)");
+        if (!layout.isWord("monolith") && !layout.isWord("modular")) {
+            throw error(layout, "Inline runtime layout must be 'monolith' or 'modular'; declare segmented placement in pipeline.runtime.yaml");
+        }
+        TplToken end = expect(Kind.RPAREN, "')'");
+        expectLineEnd();
+        return new RuntimeDecl(layout.text(), declaration.span().through(end.span()));
     }
 
     private AppDecl parseAppDecl() {
@@ -515,7 +536,8 @@ public final class TplParser {
             optionalPresence = true;
         }
         expect(Kind.COLON, "':'");
-        TypeRef typeRef = parseTypeRef(false);
+        TypeRef typeRef = current().isWord("map") && peekAt(1).kind() == Kind.LT
+            ? parseStringMapField(optionalPresence) : parseTypeRef(false);
         SourceSpan end = typeRef.span();
         Map<String, ValueExpr> constraints = new LinkedHashMap<>();
         if (at(Kind.LPAREN)) {
@@ -525,6 +547,20 @@ public final class TplParser {
         }
         expectLineEnd();
         return new FieldDecl(nameTok.text(), optionalPresence, typeRef, constraints, nameTok.span().through(end));
+    }
+
+    private TypeRef parseStringMapField(boolean optionalPresence) {
+        TplToken start = expectWord("map");
+        expect(Kind.LT, "'<'");
+        expectWord("string");
+        expect(Kind.COMMA, "','");
+        expectWord("string");
+        TplToken close = expect(Kind.GT, "'>'");
+        if (optionalPresence || at(Kind.QUESTION)) {
+            throw error(start, "A map field must be required and non-null");
+        }
+        return new TypeRef("map<string, string>", false, false, Optional.empty(), Optional.empty(),
+            false, false, start.span().through(close.span()));
     }
 
     private WrapDecl parseWrapDecl(Optional<String> javaPackage) {

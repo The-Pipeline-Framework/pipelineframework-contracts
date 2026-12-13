@@ -222,7 +222,8 @@ public final class PipelineIdlStateResolver {
         return config.typeModel().contributedTypeIdentity(name).map(identity -> identity.qualifiedName());
     }
 
-    static String toProtoFieldName(String input) {
+    /** Returns the default protobuf field name for a canonical field or discriminator. */
+    public static String toProtoFieldName(String input) {
         if (input == null || input.isBlank()) {
             return "";
         }

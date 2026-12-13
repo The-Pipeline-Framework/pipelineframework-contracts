@@ -51,7 +51,7 @@ public sealed interface PipelineTemplateTypeReference
         }
     }
 
-    /** Legacy v2 map metadata retained by the normalized compatibility view. */
+    /** A normalized map field with typed keys and values. */
     record MapType(Scalar keyType, PipelineTemplateTypeReference valueType) implements PipelineTemplateTypeReference {
         public MapType {
             if (keyType == null || valueType == null) {

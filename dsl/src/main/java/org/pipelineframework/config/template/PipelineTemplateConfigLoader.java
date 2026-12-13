@@ -855,9 +855,21 @@ public class PipelineTemplateConfigLoader {
             if (fieldName == null || fieldName.isBlank() || fieldType == null || fieldType.isBlank()) {
                 throw new IllegalStateException("Type '" + owner + "' field " + index + " must be exactly [nonBlankName, type].");
             }
+            PipelineTemplateTypeReference reference;
+            if (fieldType.matches("map<\\s*string\\s*,\\s*string\\s*>")) {
+                if (repeated || presence != PipelineFieldPresence.REQUIRED
+                    || nullability != PipelineFieldNullability.NON_NULL) {
+                    throw new IllegalStateException("Type '" + owner + "' map field '" + fieldName
+                        + "' must be required, non-null, and singular.");
+                }
+                var stringType = new PipelineTemplateTypeReference.Scalar("string");
+                reference = new PipelineTemplateTypeReference.MapType(stringType, stringType);
+            } else {
+                reference = readV3Reference(fieldType, owner + "." + fieldName);
+            }
             result.add(new PipelineTemplateTypeDefinition.Field(
                 fieldName,
-                readV3Reference(fieldType, owner + "." + fieldName),
+                reference,
                 repeated,
                 presence,
                 nullability,
