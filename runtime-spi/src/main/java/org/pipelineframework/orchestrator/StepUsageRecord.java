@@ -153,18 +153,34 @@ public record StepUsageRecord(
         int attempt,
         String phase
     ) {
-        String canonical = requireNonBlank(tenantId, "tenantId") + "\n"
-            + requireNonBlank(executionId, "executionId") + "\n"
-            + requireNonBlank(transitionKey, "transitionKey") + "\n"
-            + attempt + "\n"
-            + requireNonBlank(phase, "phase");
+        String validTenantId = requireNonBlank(tenantId, "tenantId");
+        String validExecutionId = requireNonBlank(executionId, "executionId");
+        String validTransitionKey = requireNonBlank(transitionKey, "transitionKey");
+        String validPhase = requireNonBlank(phase, "phase");
         try {
-            byte[] digest = MessageDigest.getInstance("SHA-256")
-                .digest(canonical.getBytes(StandardCharsets.UTF_8));
-            return "step-usage:v1:" + HexFormat.of().formatHex(digest);
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            updateLengthPrefixed(digest, validTenantId);
+            updateLengthPrefixed(digest, validExecutionId);
+            updateLengthPrefixed(digest, validTransitionKey);
+            updateInt(digest, attempt);
+            updateLengthPrefixed(digest, validPhase);
+            return "step-usage:v1:" + HexFormat.of().formatHex(digest.digest());
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("SHA-256 unavailable", impossible);
         }
+    }
+
+    private static void updateLengthPrefixed(MessageDigest digest, String value) {
+        byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
+        updateInt(digest, utf8.length);
+        digest.update(utf8);
+    }
+
+    private static void updateInt(MessageDigest digest, int value) {
+        digest.update((byte) (value >>> 24));
+        digest.update((byte) (value >>> 16));
+        digest.update((byte) (value >>> 8));
+        digest.update((byte) value);
     }
 
     private static long saturateAdd(long a, long b) {

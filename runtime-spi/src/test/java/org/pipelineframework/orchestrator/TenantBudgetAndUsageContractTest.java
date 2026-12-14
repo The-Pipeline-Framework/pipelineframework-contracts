@@ -57,10 +57,13 @@ class TenantBudgetAndUsageContractTest {
         assertNotEquals(
             record.idempotencyKey(),
             StepUsageRecord.deterministicIdempotencyKey("t1", "exec-1", "k1", 1, "step-return"));
+        assertNotEquals(
+            StepUsageRecord.deterministicIdempotencyKey("t", "a\nb", "c", 0, "step-return"),
+            StepUsageRecord.deterministicIdempotencyKey("t", "a", "b\nc", 0, "step-return"));
     }
 
     @Test
-    void evaluatesLock1AndLock2AdmissionCeilingsDeterministically() {
+    void evaluatesBudgetAndRunawayAdmissionCeilingsDeterministically() {
         TenantBudgetPolicy policy = TenantBudgetPolicy.builder("t1")
             .maxWindowWorkerWallMs(10_000L)
             .maxWindowWorkerGbSeconds(10L) // 10 * 1,024,000 = 10,240,000 MB-ms
