@@ -80,6 +80,36 @@ class ConnectorCallbackContractTest {
         for (String uri : List.of("/relative", "https://user:password@example.test/callback", "https://example.test/callback#secret")) {
             assertThrows(IllegalArgumentException.class, () -> new ConnectorCallbackContext("job.completed", URI.create(uri)));
         }
+
+        var messageReply = ConnectorCallbackContext.forMessageReply(
+            "risk.decision", "corr-123", "signed-secret-token", Optional.of("sqs://reply-queue"));
+        assertEquals(Optional.empty(), messageReply.optionalCallbackUri());
+        assertEquals(Optional.of("corr-123"), messageReply.correlationId());
+        assertEquals(Optional.of("signed-secret-token"), messageReply.resumeToken());
+        assertEquals(Optional.of("sqs://reply-queue"), messageReply.replyAddress());
+        assertThrows(IllegalStateException.class, messageReply::callbackUri);
+        assertFalse(messageReply.toString().contains("signed-secret-token"));
+        assertFalse(messageReply.toString().contains("reply-queue"));
+
+        var httpWithTokens = ConnectorCallbackContext.forHttpCallback(
+            "job.completed", URI.create("https://example.test/pipeline/callbacks/tok"),
+            ConnectorCallbackContext.UriPolicy.HTTPS_ONLY, "corr-1", "tok");
+        assertEquals(Optional.of("corr-1"), httpWithTokens.correlationId());
+        assertEquals(Optional.of("tok"), httpWithTokens.resumeToken());
+        assertEquals("https://example.test/pipeline/callbacks/tok", httpWithTokens.callbackUri().toASCIIString());
+
+        var req = new ProviderCallbackAuthenticationRequest(
+            new ProviderCallbackRequest("t1", "i1",
+                new ConnectorOperationIdentity(ConnectorProviderId.of("asyncapi.client"), "risk.check", ConnectorOperationKind.COMMAND, 1),
+                "risk.decision"),
+            "MESSAGE",
+            java.util.Map.of("ce-type", List.of("com.acme.risk.decision")),
+            "{}".getBytes(StandardCharsets.UTF_8),
+            List.of(new ProviderCallbackAuthenticationRequest.SecurityRequirement(
+                "awsIam", List.of(), List.of(
+                    new ProviderCallbackAuthenticationRequest.SecurityTarget("BROKER_ATTRIBUTE", "SenderId"),
+                    new ProviderCallbackAuthenticationRequest.SecurityTarget("MESSAGE_HEADER", "x-signature")))));
+        assertEquals("MESSAGE", req.method());
     }
 
     private ConnectorProviderManifest read(int schema, String fields) {

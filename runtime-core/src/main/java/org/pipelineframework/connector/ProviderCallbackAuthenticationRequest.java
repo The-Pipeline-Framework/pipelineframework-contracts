@@ -13,7 +13,7 @@ public record ProviderCallbackAuthenticationRequest(ProviderCallbackRequest call
         Objects.requireNonNull(method, "method");
         Objects.requireNonNull(headers, "headers");
         Objects.requireNonNull(body, "body");
-        if (!method.equals("POST") || body.length > 1_048_576 || headers.size() > 64) {
+        if (!List.of("POST", "MESSAGE", "EVENT").contains(method) || body.length > 1_048_576 || headers.size() > 64) {
             throw new IllegalArgumentException("callback request exceeds supported bounds");
         }
         headers = boundedHeaders(headers);
@@ -72,7 +72,8 @@ public record ProviderCallbackAuthenticationRequest(ProviderCallbackRequest call
         public SecurityTarget {
             Objects.requireNonNull(location, "location");
             Objects.requireNonNull(name, "name");
-            if (!List.of("HEADER", "QUERY", "COOKIE").contains(location) || name.isBlank() || name.length() > 256) {
+            if (!List.of("HEADER", "QUERY", "COOKIE", "MESSAGE_HEADER", "BROKER_ATTRIBUTE").contains(location)
+                || name.isBlank() || name.length() > 256) {
                 throw new IllegalArgumentException("invalid callback security target");
             }
         }
