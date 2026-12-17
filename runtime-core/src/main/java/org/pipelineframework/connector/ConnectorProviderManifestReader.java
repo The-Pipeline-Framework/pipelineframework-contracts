@@ -47,7 +47,7 @@ public final class ConnectorProviderManifestReader {
     }
 
     private static ConnectorProviderArtifactDescriptor artifact(Map<String, Object> value, int schemaVersion) {
-        requireOnly(value, "id", "version", "configurationSchema", "operations", "protocolTypes");
+        requireOnly(value, "id", "version", "configurationSchema", "operations", "protocolTypes", "inboundEvents");
         Optional<ConnectorConfigSchemaDescriptor> schema = optionalSchema(value, "configurationSchema");
         ConnectorProviderDescriptor provider = new ConnectorProviderDescriptor(
             ConnectorProviderId.of(string(value, "id")), version(object(value.get("version"), "provider version")), schema);
@@ -61,11 +61,28 @@ public final class ConnectorProviderManifestReader {
         if (schemaVersion == 1 && value.containsKey("protocolTypes")) {
             throw new IllegalArgumentException("connector provider manifest schema version 1 cannot declare protocolTypes");
         }
+        if (schemaVersion < 9 && value.containsKey("inboundEvents")) {
+            throw new IllegalArgumentException("connector provider manifest schema versions before 9 cannot declare inboundEvents");
+        }
         List<ProtocolTypeDescriptor> protocolTypes = value.containsKey("protocolTypes")
             ? array(value, "protocolTypes").stream()
                 .map(entry -> protocolType(provider.id(), object(entry, "protocol type descriptor"), schemaVersion)).toList()
             : List.of();
-        return new ConnectorProviderArtifactDescriptor(provider, operations, protocolTypes);
+        List<ConnectorInboundEventDescriptor> inboundEvents = value.containsKey("inboundEvents")
+            ? array(value, "inboundEvents").stream()
+                .map(entry -> inboundEvent(object(entry, "inbound event descriptor"), schemaVersion)).toList()
+            : List.of();
+        return new ConnectorProviderArtifactDescriptor(provider, operations, protocolTypes, inboundEvents);
+    }
+
+    private static ConnectorInboundEventDescriptor inboundEvent(Map<String, Object> value, int schemaVersion) {
+        requireOnly(value, "id", "majorVersion", "typeContract");
+        ConnectorOperationTypeContract contract = optionalTypeContract(value, schemaVersion)
+            .orElseThrow(() -> malformed("typeContract", "required for inbound event descriptor"));
+        return new ConnectorInboundEventDescriptor(
+            string(value, "id"),
+            integer(value, "majorVersion"),
+            contract);
     }
 
     private static ProtocolTypeDescriptor protocolType(

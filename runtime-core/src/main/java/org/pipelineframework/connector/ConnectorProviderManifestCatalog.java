@@ -12,6 +12,7 @@ public final class ConnectorProviderManifestCatalog {
     private final Map<ConnectorProviderId, ConnectorProviderArtifactDescriptor> providers;
     private final Map<ConnectorOperationIdentity, ConnectorOperationDescriptor> operations;
     private final Map<ProtocolTypeIdentity, ProtocolTypeDescriptor> protocolTypes;
+    private final Map<ConnectorInboundEventIdentity, ConnectorInboundEventDescriptor> inboundEvents;
 
     public ConnectorProviderManifestCatalog(Collection<ConnectorProviderManifest> manifests) {
         Objects.requireNonNull(manifests, "manifests must not be null");
@@ -22,6 +23,7 @@ public final class ConnectorProviderManifestCatalog {
         Map<ConnectorProviderId, ConnectorProviderArtifactDescriptor> providersById = new LinkedHashMap<>();
         Map<ConnectorOperationIdentity, ConnectorOperationDescriptor> operationsById = new LinkedHashMap<>();
         Map<ProtocolTypeIdentity, ProtocolTypeDescriptor> protocolTypesById = new LinkedHashMap<>();
+        Map<ConnectorInboundEventIdentity, ConnectorInboundEventDescriptor> inboundEventsById = new LinkedHashMap<>();
         for (ConnectorProviderArtifactDescriptor descriptor : descriptors) {
             ConnectorProviderArtifactDescriptor duplicate = providersById.putIfAbsent(descriptor.provider().id(), descriptor);
             if (duplicate != null) {
@@ -39,10 +41,18 @@ public final class ConnectorProviderManifestCatalog {
                         "duplicate protocol type identity in static metadata: " + protocolType.identity());
                 }
             }
+            for (ConnectorInboundEventDescriptor event : descriptor.inboundEvents()) {
+                ConnectorInboundEventIdentity identity = ConnectorInboundEventIdentity.of(descriptor.provider(), event);
+                if (inboundEventsById.putIfAbsent(identity, event) != null) {
+                    throw new IllegalArgumentException(
+                        "duplicate connector inbound event identity in static metadata: " + identity);
+                }
+            }
         }
         providers = Collections.unmodifiableMap(new LinkedHashMap<>(providersById));
         operations = Collections.unmodifiableMap(new LinkedHashMap<>(operationsById));
         protocolTypes = Collections.unmodifiableMap(new LinkedHashMap<>(protocolTypesById));
+        inboundEvents = Collections.unmodifiableMap(new LinkedHashMap<>(inboundEventsById));
     }
 
     public List<ConnectorProviderArtifactDescriptor> providers() {
@@ -51,6 +61,25 @@ public final class ConnectorProviderManifestCatalog {
 
     public Map<ConnectorOperationIdentity, ConnectorOperationDescriptor> operations() {
         return operations;
+    }
+
+    public Map<ConnectorInboundEventIdentity, ConnectorInboundEventDescriptor> inboundEvents() {
+        return inboundEvents;
+    }
+
+    public ConnectorInboundEventDescriptor requireInboundEvent(
+        ConnectorProviderId providerId,
+        int expectedProviderMajorVersion,
+        String eventId,
+        int eventMajorVersion
+    ) {
+        requireProvider(providerId, expectedProviderMajorVersion);
+        ConnectorInboundEventIdentity identity = new ConnectorInboundEventIdentity(providerId, eventId, eventMajorVersion);
+        ConnectorInboundEventDescriptor event = inboundEvents.get(identity);
+        if (event == null) {
+            throw new IllegalArgumentException("no connector inbound event static metadata found for identity: " + identity);
+        }
+        return event;
     }
 
     public ConnectorProviderArtifactDescriptor requireProvider(

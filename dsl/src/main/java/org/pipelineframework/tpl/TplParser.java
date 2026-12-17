@@ -872,6 +872,34 @@ public final class TplParser {
             expectLineEnd();
             return new PipelineBoundary("subscription", pub, mapper, javaType, options, kw.span().through(end));
         }
+        if (isStandaloneWord("event") && isFollowedByEventTarget()) {
+            advance();
+            StringBuilder target = new StringBuilder(parseKebabIdent());
+            while (at(Kind.DOT)) {
+                advance();
+                target.append('.').append(parseKebabIdent());
+            }
+            if (at(Kind.AT)) {
+                advance();
+                TplToken verTok = expect(Kind.INT, "event version integer");
+                target.append('@').append(parsePositiveInt(verTok, "event version"));
+            }
+            Optional<String> mapper = Optional.empty();
+            Optional<String> javaType = Optional.empty();
+            Map<String, ValueExpr> options = new LinkedHashMap<>();
+            SourceSpan end = previous().span();
+            while (!at(Kind.NEWLINE) && !at(Kind.DEDENT) && !at(Kind.EOF)) {
+                if (at(Kind.LPAREN)) {
+                    MapVal params = parseParamMap();
+                    mergeBoundaryParams(options, params, "'from event' boundary");
+                    end = params.span();
+                } else {
+                    throw error(current(), "Unexpected token '" + current().text() + "' in 'from event' boundary");
+                }
+            }
+            expectLineEnd();
+            return new PipelineBoundary("event", target.toString(), mapper, javaType, options, kw.span().through(end));
+        }
         String target = parseKebabIdent();
         Optional<String> mapper = Optional.empty();
         Optional<String> javaType = Optional.empty();
@@ -2486,6 +2514,21 @@ public final class TplParser {
             return new CallVal(ident, positional, named, first.span().through(close.span()));
         }
         return new IdentVal(ident, first.span().through(end));
+    }
+
+    private boolean isFollowedByEventTarget() {
+        int offset = 1;
+        if (peekAt(offset).kind() != Kind.IDENT) {
+            return false;
+        }
+        offset++;
+        while (peekAt(offset).kind() == Kind.MINUS
+            && peekAt(offset).immediatelyFollows(peekAt(offset - 1))
+            && (peekAt(offset + 1).kind() == Kind.IDENT || peekAt(offset + 1).kind() == Kind.INT)
+            && peekAt(offset + 1).immediatelyFollows(peekAt(offset))) {
+            offset += 2;
+        }
+        return peekAt(offset).kind() == Kind.DOT && peekAt(offset + 1).kind() == Kind.IDENT;
     }
 
     private String parseDottedIdent() {

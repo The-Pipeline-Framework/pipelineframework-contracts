@@ -2722,9 +2722,16 @@ public class PipelineTemplateConfigLoader {
         }
         Object subscriptionObj = inputMap.get("subscription");
         Object objectObj = inputMap.get("object");
+        Object eventObj = inputMap.get("event");
         boolean hasInlineObject = inputMap.get("from") != null || inputMap.get("emits") != null;
-        if (subscriptionObj != null && (objectObj != null || hasInlineObject)) {
+        int kinds = (subscriptionObj != null ? 1 : 0) + ((objectObj != null || hasInlineObject) ? 1 : 0)
+            + (eventObj != null ? 1 : 0);
+        if (subscriptionObj != null && (objectObj != null || hasInlineObject) && eventObj == null) {
             throw new IllegalArgumentException("pipeline input boundary cannot declare both subscription and object");
+        }
+        if (kinds > 1) {
+            throw new IllegalArgumentException(
+                "pipeline input boundary cannot declare more than one of subscription, object, or event");
         }
         if (objectObj != null && hasInlineObject) {
             throw new IllegalArgumentException("pipeline input boundary cannot mix input.object with inline from/emits");
@@ -2736,6 +2743,12 @@ public class PipelineTemplateConfigLoader {
             return new PipelineInputBoundaryConfig(new PipelineSubscriptionConfig(
                 readRequiredString(subscriptionMap, "publication", "input.subscription"),
                 readString(subscriptionMap, "mapper")));
+        }
+        if (eventObj != null) {
+            if (!(eventObj instanceof Map<?, ?> eventMap)) {
+                throw new IllegalArgumentException("input.event must be declared as a YAML map");
+            }
+            return PipelineInputBoundaryConfig.ofEvent(readEventInput(eventMap));
         }
         if (objectObj != null || hasInlineObject) {
             Map<?, ?> objectMap;
@@ -2749,6 +2762,33 @@ public class PipelineTemplateConfigLoader {
             return new PipelineInputBoundaryConfig(null, readObjectInput(objectMap));
         }
         return null;
+    }
+
+    private PipelineEventInputConfig readEventInput(Map<?, ?> eventMap) {
+        Set<String> allowed = Set.of("using", "event", "eventVersion", "type", "authenticator", "idempotencyExtractor");
+        for (Object key : eventMap.keySet()) {
+            if (!(key instanceof String name) || !allowed.contains(name)) {
+                throw new IllegalArgumentException("input.event contains unknown field '" + key + "'");
+            }
+        }
+        int eventVersion = 1;
+        if (eventMap.containsKey("eventVersion")) {
+            Object rawVersion = eventMap.get("eventVersion");
+            if (!(rawVersion instanceof Number number) || number.doubleValue() != number.intValue()) {
+                throw new IllegalArgumentException("input.event.eventVersion must be a positive integer");
+            }
+            eventVersion = number.intValue();
+        }
+        Optional<String> idempotencyExtractor = eventMap.containsKey("idempotencyExtractor")
+            ? Optional.of(readRequiredString(eventMap, "idempotencyExtractor", "input.event"))
+            : Optional.empty();
+        return new PipelineEventInputConfig(
+            readRequiredString(eventMap, "using", "input.event"),
+            readRequiredString(eventMap, "event", "input.event"),
+            eventVersion,
+            readRequiredString(eventMap, "type", "input.event"),
+            readRequiredString(eventMap, "authenticator", "input.event"),
+            idempotencyExtractor);
     }
 
     private PipelineObjectInputConfig readObjectInput(Map<?, ?> inputMap) {
