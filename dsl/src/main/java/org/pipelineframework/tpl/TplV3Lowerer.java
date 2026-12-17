@@ -491,13 +491,26 @@ public final class TplV3Lowerer {
             ev.put("event", eventName);
             ev.put("eventVersion", version);
             ev.put("type", renderTypeRefName(rootInput));
+            Set<String> seenKeys = new java.util.HashSet<>();
             for (var entry : b.options().entrySet()) {
                 String k = entry.getKey();
                 if ("auth".equals(k) || "authenticator".equals(k)) {
+                    if (!seenKeys.add("authenticator")) {
+                        throw new TplDiagnosticException(entry.getValue().span(),
+                            "Duplicate authenticator setting on 'from event' boundary ('auth' and 'authenticator' are aliases)");
+                    }
                     ev.put("authenticator", resolveJavaSymbol(asIdentOrString(entry.getValue()), entry.getValue().span()));
                 } else if ("idempotency".equals(k) || "idempotencyExtractor".equals(k)) {
+                    if (!seenKeys.add("idempotencyExtractor")) {
+                        throw new TplDiagnosticException(entry.getValue().span(),
+                            "Duplicate idempotency extractor setting on 'from event' boundary ('idempotency' and 'idempotencyExtractor' are aliases)");
+                    }
                     ev.put("idempotencyExtractor", resolveJavaSymbol(asIdentOrString(entry.getValue()), entry.getValue().span()));
                 } else if ("type".equals(k)) {
+                    if (!seenKeys.add("type")) {
+                        throw new TplDiagnosticException(entry.getValue().span(),
+                            "Duplicate 'type' option on 'from event' boundary");
+                    }
                     ev.put("type", normalizeCanonicalTypeName(asIdentOrString(entry.getValue())));
                 } else {
                     throw new TplDiagnosticException(entry.getValue().span(),
