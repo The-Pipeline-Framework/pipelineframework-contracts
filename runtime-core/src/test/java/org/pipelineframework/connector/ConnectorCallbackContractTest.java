@@ -98,6 +98,22 @@ class ConnectorCallbackContractTest {
         assertEquals(Optional.of("tok"), httpWithTokens.resumeToken());
         assertEquals("https://example.test/pipeline/callbacks/tok", httpWithTokens.callbackUri().toASCIIString());
 
+        assertThrows(IllegalArgumentException.class, () -> new ConnectorCallbackContext(
+            "risk.decision", Optional.empty(), ConnectorCallbackContext.UriPolicy.HTTPS_ONLY,
+            Optional.empty(), Optional.empty(), Optional.empty()));
+        assertThrows(IllegalArgumentException.class, () -> new ConnectorCallbackContext(
+            "risk.decision", Optional.empty(), ConnectorCallbackContext.UriPolicy.HTTPS_ONLY,
+            Optional.of("corr-only"), Optional.empty(), Optional.empty()));
+        assertThrows(IllegalArgumentException.class, () -> new ConnectorCallbackContext(
+            "risk.decision", Optional.empty(), ConnectorCallbackContext.UriPolicy.HTTPS_ONLY,
+            Optional.empty(), Optional.of("token-only"), Optional.empty()));
+        assertThrows(IllegalArgumentException.class, () -> ConnectorCallbackContext.forMessageReply(
+            "risk.decision", "   ", "valid-token", Optional.empty()));
+        assertThrows(IllegalArgumentException.class, () -> ConnectorCallbackContext.forMessageReply(
+            "risk.decision", "corr-1", "a".repeat(8193), Optional.empty()));
+        assertThrows(IllegalArgumentException.class, () -> ConnectorCallbackContext.forMessageReply(
+            "risk.decision", "corr-1", "bad\ntoken", Optional.empty()));
+
         var req = new ProviderCallbackAuthenticationRequest(
             new ProviderCallbackRequest("t1", "i1",
                 new ConnectorOperationIdentity(ConnectorProviderId.of("asyncapi.client"), "risk.check", ConnectorOperationKind.COMMAND, 1),

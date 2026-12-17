@@ -73,9 +73,9 @@ public record ConnectorCallbackContext(
         correlationId = validateOptionalToken(correlationId, "correlationId");
         resumeToken = validateOptionalToken(resumeToken, "resumeToken");
         replyAddress = validateOptionalToken(replyAddress, "replyAddress");
-        if (optionalCallbackUri.isEmpty() && correlationId.isEmpty() && resumeToken.isEmpty()) {
+        if (optionalCallbackUri.isEmpty() && (correlationId.isEmpty() || resumeToken.isEmpty())) {
             throw new IllegalArgumentException(
-                "callback context must supply either a callback URI or correlation/resume tokens");
+                "callback context must supply either a callback URI or both correlationId and resumeToken");
         }
         if (optionalCallbackUri.isPresent()) {
             URI uri = optionalCallbackUri.orElseThrow();
