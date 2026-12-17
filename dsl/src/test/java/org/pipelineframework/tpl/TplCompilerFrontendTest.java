@@ -1766,4 +1766,42 @@ class TplCompilerFrontendTest {
         assertEquals("AgentTurn", decideStep.inputTypeName());
         assertTrue(decideStep.accepts().isEmpty());
     }
+
+    @Test
+    void lowersStaticBrokerReplyCallbackWithoutEndpointResolver(@TempDir Path tempDir) throws Exception {
+        String tpl = """
+            module com.acme.risk
+            app "Risk Check" via rest on function
+
+            connector events = asyncapi.client@1
+
+            record RiskInput
+              orderId: string
+            record Ack
+              accepted: boolean
+            record RiskDecision
+              approved: boolean
+            record RiskResult
+              orderId: string
+              approved: boolean
+
+            pipeline of RiskResult: main
+              command RiskInput using events.credit.risk.request@1 (id = RiskCommandId)
+                await Ack (
+                  timeout     = 10m,
+                  correlation = signedResumeToken,
+                  callback    = risk.reply (auth = RiskReplyAuthenticator),
+                  completion  = RiskDecision via RiskDecisionProjector
+                )
+                as "Request credit risk check"
+            """;
+        Path file = tempDir.resolve("risk.tpl");
+        Files.writeString(file, tpl);
+        var loaded = new PipelineYamlConfigLoader().load(file);
+        var step = loaded.steps().getFirst();
+        var cb = step.awaitConfig().callback().orElseThrow();
+        assertEquals("risk.reply", cb.name());
+        assertTrue(cb.endpointResolver().isEmpty());
+        assertEquals("com.acme.risk.RiskReplyAuthenticator", cb.authenticator());
+    }
 }

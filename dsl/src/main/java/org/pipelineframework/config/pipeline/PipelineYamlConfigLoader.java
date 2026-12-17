@@ -867,16 +867,22 @@ public class PipelineYamlConfigLoader {
             if (awaitMap.containsKey("transport") || awaitMap.containsKey("idempotency")
                 || !"signedResumeToken".equals(correlation.strategy())
                 || !(awaitMap.get("callback") instanceof Map<?, ?> callback)
-                || !callback.keySet().equals(Set.of("name", "endpointResolver", "authenticator"))) {
+                || !Set.of("name", "endpointResolver", "authenticator").containsAll(callback.keySet())
+                || !callback.containsKey("name")
+                || !callback.containsKey("authenticator")) {
                 throw new IllegalArgumentException("step '" + stepName + "' callback requires signed tokens and excludes transport/idempotency");
             }
             Optional<PipelineYamlAwaitCompletion> completion = readAwaitCompletion(awaitMap, stepName);
             if (completion.isEmpty()) {
                 throw new IllegalArgumentException("step '" + stepName + "' callback requires await.completion");
             }
+            Optional<String> endpointResolver = callback.containsKey("endpointResolver")
+                ? Optional.of(readRequiredString(callback, "endpointResolver", "callback"))
+                : Optional.empty();
             return new PipelineYamlAwaitConfig(correlation, Optional.empty(), completion,
                 Optional.of(new PipelineYamlAwaitCallback(
-                    readRequiredString(callback, "name", "callback"), readRequiredString(callback, "endpointResolver", "callback"),
+                    readRequiredString(callback, "name", "callback"),
+                    endpointResolver,
                     readRequiredString(callback, "authenticator", "callback"))), acceptedTypes, branchOutput);
         }
         PipelineYamlAwaitTransport transport = readAwaitTransport(awaitMap, stepName);

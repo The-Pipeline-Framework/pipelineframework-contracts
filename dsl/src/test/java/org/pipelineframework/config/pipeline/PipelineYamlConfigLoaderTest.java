@@ -747,6 +747,35 @@ class PipelineYamlConfigLoaderTest {
             """));
         assertEquals("com.example.JobCallback",
             valid.steps().getFirst().awaitConfig().completion().orElseThrow().type());
+        assertEquals(Optional.of("com.example.CallbackEndpoint"),
+            valid.steps().getFirst().awaitConfig().callback().orElseThrow().endpointResolver());
+
+        // Static broker reply channels omit endpointResolver while keeping signed tokens + authenticator.
+        PipelineYamlConfig brokerReply = loader.load(new StringReader("""
+            basePackage: com.example
+            connectors:
+              events:
+                provider: asyncapi.client
+                version: 1
+            steps:
+              - name: Check risk
+                kind: command
+                operation: credit.risk.request
+                using: events
+                await:
+                  correlation:
+                    strategy: signedResumeToken
+                  callback:
+                    name: credit.risk.reply
+                    authenticator: com.example.RiskReplyAuthenticator
+                  completion:
+                    type: com.example.RiskDecision
+                    projector: com.example.RiskProjector
+            """));
+        var cb = brokerReply.steps().getFirst().awaitConfig().callback().orElseThrow();
+        assertEquals("credit.risk.reply", cb.name());
+        assertTrue(cb.endpointResolver().isEmpty());
+        assertEquals("com.example.RiskReplyAuthenticator", cb.authenticator());
     }
 
     @Test
