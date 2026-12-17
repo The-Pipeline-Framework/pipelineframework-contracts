@@ -34,12 +34,13 @@ public final class ConnectorProviderArtifacts {
 
     public static ConnectorProviderManifest manifestFromArtifacts(List<ConnectorProviderArtifactDescriptor> artifacts) {
         Objects.requireNonNull(artifacts, "provider artifacts must not be null");
+        boolean hasInboundEvents = artifacts.stream().anyMatch(artifact -> !artifact.inboundEvents().isEmpty());
         boolean hasApplicationProjectedTypes = artifacts.stream()
             .flatMap(artifact -> artifact.operations().stream())
             .flatMap(operation -> operation.typeContract().stream())
             .anyMatch(contract -> contract.mode() == ConnectorOperationTypeMode.APPLICATION_PROJECTED);
-        return new ConnectorProviderManifest(hasApplicationProjectedTypes
-            ? ConnectorProviderManifest.CURRENT_SCHEMA_VERSION : 7, artifacts);
+        int schemaVersion = hasInboundEvents ? 9 : (hasApplicationProjectedTypes ? 8 : 7);
+        return new ConnectorProviderManifest(schemaVersion, artifacts);
     }
 
     public static void write(Path classesDirectory, Collection<? extends ConnectorProvider<?>> providers) {
@@ -82,7 +83,18 @@ public final class ConnectorProviderArtifacts {
             appendJoined(json, artifact.protocolTypes(), ConnectorProviderArtifacts::protocolType);
             json.append(']');
         }
+        if (!artifact.inboundEvents().isEmpty()) {
+            json.append(",\"inboundEvents\":[");
+            appendJoined(json, artifact.inboundEvents(), ConnectorProviderArtifacts::inboundEvent);
+            json.append(']');
+        }
         return json.append('}').toString();
+    }
+
+    private static String inboundEvent(ConnectorInboundEventDescriptor event) {
+        return "{\"id\":" + quote(event.id())
+            + ",\"majorVersion\":" + event.majorVersion()
+            + ",\"typeContract\":{\"input\":" + quote(event.typeContract().inputType()) + "}}";
     }
 
     private static String protocolType(ProtocolTypeDescriptor descriptor) {

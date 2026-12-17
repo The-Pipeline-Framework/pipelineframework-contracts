@@ -1804,4 +1804,36 @@ class TplCompilerFrontendTest {
         assertTrue(cb.endpointResolver().isEmpty());
         assertEquals("com.acme.risk.RiskReplyAuthenticator", cb.authenticator());
     }
+
+    @Test
+    void lowersFromEventInputBoundaryInTplAndYamlV3(@TempDir Path tempDir) throws Exception {
+        String tpl = """
+            module com.acme.orders
+            app "Order Intake" via rest on function
+
+            connector webhooks = http.client@1
+
+            record OrderCreated
+              orderId: string
+            record OrderOutcome
+              orderId: string
+
+            pipeline of OrderOutcome: main
+              from event webhooks.order.created@1 (auth = OrderWebhookAuthenticator, idempotency = OrderIdempotencyExtractor)
+              step OrderCreated using ProcessOrderService
+                as "Process order"
+            """;
+        Path file = tempDir.resolve("orders.tpl");
+        Files.writeString(file, tpl);
+        var yamlCfg = new PipelineYamlConfigLoader().load(file);
+        var tplCfg = new org.pipelineframework.config.template.PipelineTemplateConfigLoader().load(file);
+        var ev = yamlCfg.input().event();
+        assertEquals("webhooks", ev.using());
+        assertEquals("order.created", ev.event());
+        assertEquals(1, ev.eventVersion());
+        assertEquals("OrderCreated", ev.type());
+        assertEquals("com.acme.orders.OrderWebhookAuthenticator", ev.authenticator());
+        assertEquals(java.util.Optional.of("com.acme.orders.OrderIdempotencyExtractor"), ev.idempotencyExtractor());
+        assertEquals(ev, tplCfg.input().event());
+    }
 }

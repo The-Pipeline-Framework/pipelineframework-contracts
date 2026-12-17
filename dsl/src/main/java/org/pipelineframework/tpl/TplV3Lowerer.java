@@ -471,6 +471,45 @@ public final class TplV3Lowerer {
             b.mapper().ifPresent(m -> sub.put("mapper", resolveJavaSymbol(m, b.span())));
             return Map.of("subscription", sub);
         }
+        if ("event".equals(b.kind())) {
+            String rawTarget = b.target();
+            int version = 1;
+            int atIdx = rawTarget.indexOf('@');
+            if (atIdx >= 0) {
+                version = Integer.parseInt(rawTarget.substring(atIdx + 1));
+                rawTarget = rawTarget.substring(0, atIdx);
+            }
+            int dotIdx = rawTarget.indexOf('.');
+            if (dotIdx <= 0 || dotIdx == rawTarget.length() - 1) {
+                throw new TplDiagnosticException(b.span(),
+                    "Input event boundary requires '<binding>.<event>[@<version>]', got '" + b.target() + "'");
+            }
+            String binding = rawTarget.substring(0, dotIdx);
+            String eventName = rawTarget.substring(dotIdx + 1);
+            Map<String, Object> ev = new LinkedHashMap<>();
+            ev.put("using", binding);
+            ev.put("event", eventName);
+            ev.put("eventVersion", version);
+            ev.put("type", renderTypeRefName(rootInput));
+            for (var entry : b.options().entrySet()) {
+                String k = entry.getKey();
+                if ("auth".equals(k) || "authenticator".equals(k)) {
+                    ev.put("authenticator", resolveJavaSymbol(asIdentOrString(entry.getValue()), entry.getValue().span()));
+                } else if ("idempotency".equals(k) || "idempotencyExtractor".equals(k)) {
+                    ev.put("idempotencyExtractor", resolveJavaSymbol(asIdentOrString(entry.getValue()), entry.getValue().span()));
+                } else if ("type".equals(k)) {
+                    ev.put("type", normalizeCanonicalTypeName(asIdentOrString(entry.getValue())));
+                } else {
+                    throw new TplDiagnosticException(entry.getValue().span(),
+                        "Unsupported option '" + k + "' on 'from event' boundary");
+                }
+            }
+            if (!ev.containsKey("authenticator")) {
+                throw new TplDiagnosticException(b.span(),
+                    "Input event boundary requires 'auth = <Authenticator>'");
+            }
+            return Map.of("event", ev);
+        }
         Map<String, Object> input = new LinkedHashMap<>();
         input.put("from", b.target());
         Map<String, Object> emits = new LinkedHashMap<>();

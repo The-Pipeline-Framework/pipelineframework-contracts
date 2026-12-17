@@ -100,7 +100,7 @@ class ConnectorProviderArtifactsTest {
         assertTrue(json.contains("line\\nfeed"));
         assertTrue(json.contains("tab\\tvalue"));
         assertTrue(json.contains("unit\\u0001separator"));
-        assertTrue(json.contains("\"schemaVersion\":8"));
+        assertTrue(json.contains("\"schemaVersion\":" + ConnectorProviderManifest.CURRENT_SCHEMA_VERSION));
         assertTrue(!json.contains("executionCapabilities"));
         assertEquals(manifest, parsed);
     }
