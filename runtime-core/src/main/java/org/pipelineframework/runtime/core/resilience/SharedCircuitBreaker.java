@@ -61,6 +61,7 @@ public final class SharedCircuitBreaker implements CircuitBreaker {
         if (cached != null && cached.isFresh(startedAt, maxStateStaleness)) {
             return decisionForFreshSnapshot(key, cached.snapshot(), startedAt);
         }
+        long readGen = cached == null ? 0L : cached.invalidationGen();
         CompletionStage<SharedCircuitSnapshot> readStage;
         try {
             readStage = store.read(identity, policy);
@@ -72,7 +73,7 @@ public final class SharedCircuitBreaker implements CircuitBreaker {
         }
         return readStage
             .thenCompose(snapshot -> {
-                CachedSnapshot effective = cache(key, snapshot, startedAt);
+                CachedSnapshot effective = cache(key, snapshot, startedAt, readGen);
                 Instant decisionNow = clock.instant();
                 if (effective.snapshot().status() == SharedCircuitStatus.CLOSED
                     && !effective.isFresh(decisionNow, maxStateStaleness)) {
@@ -107,9 +108,11 @@ public final class SharedCircuitBreaker implements CircuitBreaker {
         if (probeStage == null) {
             return CompletableFuture.completedFuture(unavailable(key.identity(), startedAt));
         }
+        CachedSnapshot beforeProbe = cache.get(key);
+        long probeGen = beforeProbe == null ? 0L : beforeProbe.invalidationGen();
         return probeStage
             .thenApply(decision -> {
-                CachedSnapshot effective = cache(key, decision.snapshot(), startedAt);
+                CachedSnapshot effective = cache(key, decision.snapshot(), startedAt, probeGen);
                 if (decision.permitted()) {
                     return new CircuitDecision.Permitted(new SharedPermit(
                         key, decision.probe().orElseThrow()));
@@ -152,27 +155,39 @@ public final class SharedCircuitBreaker implements CircuitBreaker {
     }
 
     private CachedSnapshot cache(CacheKey key, SharedCircuitSnapshot snapshot, Instant observedAt) {
+        return cache(key, snapshot, observedAt, Long.MAX_VALUE);
+    }
+
+    private CachedSnapshot cache(CacheKey key, SharedCircuitSnapshot snapshot, Instant observedAt, long startedAtGen) {
         Objects.requireNonNull(snapshot, "snapshot must not be null");
         AtomicReference<CircuitStateTransition> change = new AtomicReference<>();
         CachedSnapshot result = cache.compute(key, (ignored, previous) -> {
             if (previous == null) {
-                return new CachedSnapshot(snapshot, observedAt);
+                return new CachedSnapshot(snapshot, observedAt, true, 0L);
             }
             if (isOlder(snapshot, previous.snapshot())) {
                 return previous;
             }
             if (sameVersion(snapshot, previous.snapshot())) {
+                if (startedAtGen < previous.invalidationGen()) {
+                    return previous;
+                }
                 Instant freshest = observedAt.isAfter(previous.observedAt()) ? observedAt : previous.observedAt();
-                return new CachedSnapshot(previous.snapshot(), freshest);
+                return new CachedSnapshot(previous.snapshot(), freshest, true, previous.invalidationGen());
             }
             transition(previous.snapshot().status(), snapshot.status()).ifPresent(change::set);
-            return new CachedSnapshot(snapshot, observedAt);
+            return new CachedSnapshot(snapshot, observedAt, true, previous.invalidationGen());
         });
         CircuitStateTransition observedChange = change.get();
         if (observedChange != null) {
             notifyTransition(key.identity(), observedChange);
         }
         return result;
+    }
+
+    private void invalidateCache(CacheKey key) {
+        cache.computeIfPresent(key, (ignored, previous) ->
+            new CachedSnapshot(previous.snapshot(), Instant.MIN, false, previous.invalidationGen() + 1L));
     }
 
     private static boolean isOlder(SharedCircuitSnapshot candidate, SharedCircuitSnapshot current) {
@@ -253,15 +268,15 @@ public final class SharedCircuitBreaker implements CircuitBreaker {
             try {
                 completion = store.completeProbe(key.identity(), key.policy(), probe, outcome, now);
             } catch (RuntimeException error) {
-                cache.remove(key);
+                invalidateCache(key);
                 return CompletableFuture.completedFuture(null);
             }
             if (completion == null) {
-                cache.remove(key);
+                invalidateCache(key);
                 return CompletableFuture.completedFuture(null);
             }
             return completion.handle((ignored, error) -> {
-                cache.remove(key);
+                invalidateCache(key);
                 return null;
             });
         }
@@ -324,13 +339,19 @@ public final class SharedCircuitBreaker implements CircuitBreaker {
                     continue;
                 }
                 FailureBatch currentBatch = batch;
+                AtomicReference<FailureBatch> inlineNext = new AtomicReference<>();
+                AtomicBoolean handedOff = new AtomicBoolean(false);
                 stage.whenComplete((snapshot, error) -> {
                     FailureBatch next = finishBatchAndClaimNext(currentBatch, snapshot, error, startedAt);
-                    if (next != null) {
+                    inlineNext.set(next);
+                    if (!handedOff.compareAndSet(false, true) && next != null) {
                         flush(next);
                     }
                 });
-                return;
+                if (handedOff.compareAndSet(false, true)) {
+                    return;
+                }
+                batch = inlineNext.get();
             }
         }
 
@@ -343,8 +364,8 @@ public final class SharedCircuitBreaker implements CircuitBreaker {
             if (error == null && snapshot != null) {
                 cache(key, snapshot, startedAt);
             } else {
-                // Evict cached state so subsequent admissions consult the store and fail closed if still unavailable.
-                cache.remove(key);
+                // Invalidate freshness while preserving snapshot epoch/version ordering baseline.
+                invalidateCache(key);
             }
             // Bookkeeping errors must not replace the caller's workload result.
             batch.completion().complete(null);
@@ -389,9 +410,14 @@ public final class SharedCircuitBreaker implements CircuitBreaker {
     private record CacheKey(CircuitIdentity identity, CircuitPolicy policy) {
     }
 
-    private record CachedSnapshot(SharedCircuitSnapshot snapshot, Instant observedAt) {
+    private record CachedSnapshot(
+        SharedCircuitSnapshot snapshot,
+        Instant observedAt,
+        boolean fresh,
+        long invalidationGen
+    ) {
         private boolean isFresh(Instant now, java.time.Duration maxStaleness) {
-            return !observedAt.plus(maxStaleness).isBefore(now);
+            return fresh && !observedAt.plus(maxStaleness).isBefore(now);
         }
     }
 

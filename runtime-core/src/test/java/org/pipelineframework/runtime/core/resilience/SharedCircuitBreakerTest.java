@@ -222,6 +222,64 @@ class SharedCircuitBreakerTest {
         assertTrue(store.failureWrites == 3);
     }
 
+    @Test
+    void drainsLargeQueuedFailureBacklogWithoutStackOverflow() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-07-19T10:00:00Z"));
+        FakeStore store = new FakeStore(clock);
+        SharedCircuitBreaker breaker = breaker(store, clock);
+
+        int count = 5_000;
+        List<CircuitPermit> permits = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            permits.add(permit(breaker.acquire(IDENTITY, POLICY)));
+        }
+
+        store.holdFailureWrites = true;
+        CompletableFuture<Void> first = permits.getFirst().healthFailure().toCompletableFuture();
+        List<CompletableFuture<Void>> rest = new ArrayList<>(count - 1);
+        for (int i = 1; i < count; i++) {
+            clock.advance(Duration.ofMillis(1));
+            rest.add(permits.get(i).healthFailure().toCompletableFuture());
+        }
+
+        store.holdFailureWrites = false;
+        store.completeFailureWrite(0);
+        first.get(5, TimeUnit.SECONDS);
+        for (CompletableFuture<Void> f : rest) {
+            f.get(5, TimeUnit.SECONDS);
+        }
+        assertEquals(count, store.failureWrites);
+    }
+
+    @Test
+    void failedWriteInvalidationPreservesVersionFloorAgainstDelayedClosedRead() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-07-19T10:00:00Z"));
+        FakeStore store = new FakeStore(clock);
+        SharedCircuitBreaker breaker = breaker(store, clock);
+
+        CircuitPermit p1 = permit(breaker.acquire(IDENTITY, POLICY));
+        CircuitPermit p2 = permit(breaker.acquire(IDENTITY, POLICY));
+
+        // Expire cache and start a delayed read that will later return stale CLOSED (epoch=0, version=0).
+        clock.advance(Duration.ofSeconds(2));
+        store.holdReads = true;
+        CompletionStage<CircuitDecision> delayedRead = breaker.acquire(IDENTITY, POLICY);
+        store.holdReads = false;
+
+        // First failure write caches newer OPEN (epoch=1, version=1).
+        p1.healthFailure().toCompletableFuture().get(2, TimeUnit.SECONDS);
+
+        // Second failure write fails and invalidates cache freshness (must NOT erase epoch/version floor).
+        store.failFailureWrites = true;
+        p2.healthFailure().toCompletableFuture().get(2, TimeUnit.SECONDS);
+        store.failFailureWrites = false;
+
+        // Now complete the earlier delayed CLOSED read; it must NOT restore CLOSED admissions.
+        store.pendingReads.getFirst().complete(SharedCircuitSnapshot.closed());
+        CircuitDecision delayedDecision = delayedRead.toCompletableFuture().get(2, TimeUnit.SECONDS);
+        assertInstanceOf(CircuitDecision.Rejected.class, delayedDecision);
+    }
+
     private static SharedCircuitBreaker breaker(FakeStore store, Clock clock) {
         return new SharedCircuitBreaker(store, clock, Duration.ofSeconds(1), Duration.ofSeconds(2),
             CircuitBreakerListener.NOOP);
