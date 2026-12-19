@@ -114,6 +114,44 @@ class PipelineContractDescriptorTest {
     }
 
     @Test
+    void deepCopiesNestedCanonicalTypesAndImportedCommandPolicy() {
+        var nestedFields = new java.util.ArrayList<>(List.of("id"));
+        var nestedSchema = new LinkedHashMap<String, Object>();
+        nestedSchema.put("required", nestedFields);
+        var canonicalFields = new LinkedHashMap<String, Object>();
+        canonicalFields.put("schema", nestedSchema);
+        var canonicalTypes = new LinkedHashMap<String, Map<String, Object>>();
+        canonicalTypes.put("example.Order", canonicalFields);
+
+        var nestedRetry = new LinkedHashMap<String, Object>();
+        nestedRetry.put("codes", new java.util.ArrayList<>(List.of(429, 503)));
+        var commandPolicy = new LinkedHashMap<String, Object>();
+        commandPolicy.put("retry", nestedRetry);
+        var callable = new ImportedBlockCallableDescriptor(
+            "StepA", "aliasA", "reqA", "COMMAND", "bindingA", "providerA", 1, "opA", 1,
+            "In", "Out", Map.of(), "gen", "dup", commandPolicy, "digest");
+
+        var descriptor = new PipelineContractDescriptor(
+            PipelineContractDescriptor.CURRENT_SCHEMA_VERSION,
+            "example", "contract-v1", "sha256:contract", "LOCAL", "LOCAL", "example-module", false, "MONOLITH",
+            List.of(), PipelineBundleCapabilities.defaults(), canonicalTypes, "sha256:catalog",
+            PipelineCompositionDescriptor.empty(), List.of(), List.of());
+
+        nestedFields.add("tampered");
+        nestedSchema.put("tampered", true);
+        ((List<Integer>) nestedRetry.get("codes")).add(500);
+        nestedRetry.put("tampered", true);
+
+        Map<?, ?> storedSchema = (Map<?, ?>) descriptor.canonicalTypes().get("example.Order").get("schema");
+        assertEquals(List.of("id"), storedSchema.get("required"));
+        assertThrows(UnsupportedOperationException.class, () -> ((List<?>) storedSchema.get("required")).clear());
+
+        Map<?, ?> storedRetry = (Map<?, ?>) callable.commandPolicy().get("retry");
+        assertEquals(List.of(429, 503), storedRetry.get("codes"));
+        assertThrows(UnsupportedOperationException.class, () -> ((List<?>) storedRetry.get("codes")).clear());
+    }
+
+    @Test
     void payloadBoundaryCollectionsAreDeeplyImmutableAndRequireSchemaThree() {
         var operations = new java.util.ArrayList<>(List.of("initiate", "part", "complete", "abort"));
         var boundary = new LinkedHashMap<String, Object>();

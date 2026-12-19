@@ -2,6 +2,8 @@ package org.pipelineframework.runtime.core.resilience;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -10,6 +12,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Bounded-staleness shared dependency circuit admission.
@@ -25,8 +28,8 @@ public final class SharedCircuitBreaker implements CircuitBreaker {
     private final java.time.Duration backendRetryDelay;
     private final String owner;
     private final CircuitBreakerListener listener;
-    private final ConcurrentMap<CircuitIdentity, CachedSnapshot> cache = new ConcurrentHashMap<>();
-    private final ConcurrentMap<CircuitIdentity, FailureFlush> failureFlushes = new ConcurrentHashMap<>();
+    private final ConcurrentMap<CacheKey, CachedSnapshot> cache = new ConcurrentHashMap<>();
+    private final ConcurrentMap<CacheKey, FailureFlush> failureFlushes = new ConcurrentHashMap<>();
     private final Object failureFlushLock = new Object();
 
     public SharedCircuitBreaker(
@@ -52,56 +55,79 @@ public final class SharedCircuitBreaker implements CircuitBreaker {
             return CompletableFuture.failedFuture(new IllegalArgumentException(
                 "SharedCircuitBreaker only guarantees " + CircuitScope.SHARED_DEPENDENCY));
         }
-        Instant now = clock.instant();
-        CachedSnapshot cached = cache.get(identity);
-        if (cached != null && cached.isFresh(now, maxStateStaleness)) {
-            return decisionForFreshSnapshot(identity, policy, cached.snapshot(), now);
+        CacheKey key = new CacheKey(identity, policy);
+        Instant startedAt = clock.instant();
+        CachedSnapshot cached = cache.get(key);
+        if (cached != null && cached.isFresh(startedAt, maxStateStaleness)) {
+            return decisionForFreshSnapshot(key, cached.snapshot(), startedAt);
         }
-        return store.read(identity, policy)
+        CompletionStage<SharedCircuitSnapshot> readStage;
+        try {
+            readStage = store.read(identity, policy);
+        } catch (RuntimeException error) {
+            return CompletableFuture.completedFuture(unavailable(identity, startedAt));
+        }
+        if (readStage == null) {
+            return CompletableFuture.completedFuture(unavailable(identity, startedAt));
+        }
+        return readStage
             .thenCompose(snapshot -> {
-                cache(identity, snapshot, now);
-                return decisionForFreshSnapshot(identity, policy, snapshot, now);
+                CachedSnapshot effective = cache(key, snapshot, startedAt);
+                Instant decisionNow = clock.instant();
+                if (effective.snapshot().status() == SharedCircuitStatus.CLOSED
+                    && !effective.isFresh(decisionNow, maxStateStaleness)) {
+                    return CompletableFuture.completedFuture(unavailable(identity, decisionNow));
+                }
+                return decisionForFreshSnapshot(key, effective.snapshot(), decisionNow);
             })
-            .exceptionally(error -> unavailable(identity, now));
+            .exceptionally(error -> unavailable(identity, clock.instant()));
     }
 
     private CompletionStage<CircuitDecision> decisionForFreshSnapshot(
-        CircuitIdentity identity,
-        CircuitPolicy policy,
+        CacheKey key,
         SharedCircuitSnapshot snapshot,
         Instant now
     ) {
         return switch (snapshot.status()) {
-            case CLOSED -> CompletableFuture.completedFuture(permitted(identity, policy));
+            case CLOSED -> CompletableFuture.completedFuture(permitted(key));
             case OPEN -> now.isBefore(snapshot.openUntil())
-                ? CompletableFuture.completedFuture(rejected(identity, policy, snapshot.openUntil()))
-                : acquireProbe(identity, policy, now);
-            case HALF_OPEN -> acquireProbe(identity, policy, now);
+                ? CompletableFuture.completedFuture(rejected(key.identity(), key.policy(), snapshot.openUntil()))
+                : acquireProbe(key, now);
+            case HALF_OPEN -> acquireProbe(key, now);
         };
     }
 
-    private CompletionStage<CircuitDecision> acquireProbe(
-        CircuitIdentity identity,
-        CircuitPolicy policy,
-        Instant now
-    ) {
-        return store.acquireHalfOpenProbe(identity, policy, owner, now)
+    private CompletionStage<CircuitDecision> acquireProbe(CacheKey key, Instant startedAt) {
+        CompletionStage<SharedCircuitProbeDecision> probeStage;
+        try {
+            probeStage = store.acquireHalfOpenProbe(key.identity(), key.policy(), owner, startedAt);
+        } catch (RuntimeException error) {
+            return CompletableFuture.completedFuture(unavailable(key.identity(), startedAt));
+        }
+        if (probeStage == null) {
+            return CompletableFuture.completedFuture(unavailable(key.identity(), startedAt));
+        }
+        return probeStage
             .thenApply(decision -> {
-                cache(identity, decision.snapshot(), now);
+                CachedSnapshot effective = cache(key, decision.snapshot(), startedAt);
                 if (decision.permitted()) {
                     return new CircuitDecision.Permitted(new SharedPermit(
-                        identity, policy, decision.probe().orElseThrow()));
+                        key, decision.probe().orElseThrow()));
                 }
-                if (decision.snapshot().status() == SharedCircuitStatus.CLOSED) {
-                    return permitted(identity, policy);
+                Instant decisionNow = clock.instant();
+                if (effective.snapshot().status() == SharedCircuitStatus.CLOSED) {
+                    if (!effective.isFresh(decisionNow, maxStateStaleness)) {
+                        return unavailable(key.identity(), decisionNow);
+                    }
+                    return permitted(key);
                 }
-                return rejected(identity, policy, decision.notBefore());
+                return rejected(key.identity(), key.policy(), decision.notBefore());
             })
-            .exceptionally(error -> unavailable(identity, now));
+            .exceptionally(error -> unavailable(key.identity(), clock.instant()));
     }
 
-    private CircuitDecision permitted(CircuitIdentity identity, CircuitPolicy policy) {
-        return new CircuitDecision.Permitted(new ClosedPermit(identity, policy));
+    private CircuitDecision permitted(CacheKey key) {
+        return new CircuitDecision.Permitted(new ClosedPermit(key));
     }
 
     private static CircuitDecision rejected(CircuitIdentity identity, CircuitPolicy policy, Instant notBefore) {
@@ -113,22 +139,51 @@ public final class SharedCircuitBreaker implements CircuitBreaker {
             identity, CircuitScope.SHARED_DEPENDENCY, now.plus(backendRetryDelay)));
     }
 
-    private CompletionStage<Void> recordHealthFailure(CircuitIdentity identity, CircuitPolicy policy) {
+    private CompletionStage<Void> recordHealthFailure(CacheKey key) {
+        Instant observedAt = clock.instant();
         synchronized (failureFlushLock) {
-            FailureFlush flush = failureFlushes.get(identity);
+            FailureFlush flush = failureFlushes.get(key);
             if (flush == null) {
-                flush = new FailureFlush(identity, policy);
-                failureFlushes.put(identity, flush);
+                flush = new FailureFlush(key);
+                failureFlushes.put(key, flush);
             }
-            return flush.record();
+            return flush.record(observedAt);
         }
     }
 
-    private void cache(CircuitIdentity identity, SharedCircuitSnapshot snapshot, Instant observedAt) {
-        CachedSnapshot previous = cache.put(identity, new CachedSnapshot(snapshot, observedAt));
-        if (previous != null) {
-            transition(previous.snapshot().status(), snapshot.status()).ifPresent(change -> notifyTransition(identity, change));
+    private CachedSnapshot cache(CacheKey key, SharedCircuitSnapshot snapshot, Instant observedAt) {
+        Objects.requireNonNull(snapshot, "snapshot must not be null");
+        AtomicReference<CircuitStateTransition> change = new AtomicReference<>();
+        CachedSnapshot result = cache.compute(key, (ignored, previous) -> {
+            if (previous == null) {
+                return new CachedSnapshot(snapshot, observedAt);
+            }
+            if (isOlder(snapshot, previous.snapshot())) {
+                return previous;
+            }
+            if (sameVersion(snapshot, previous.snapshot())) {
+                Instant freshest = observedAt.isAfter(previous.observedAt()) ? observedAt : previous.observedAt();
+                return new CachedSnapshot(previous.snapshot(), freshest);
+            }
+            transition(previous.snapshot().status(), snapshot.status()).ifPresent(change::set);
+            return new CachedSnapshot(snapshot, observedAt);
+        });
+        CircuitStateTransition observedChange = change.get();
+        if (observedChange != null) {
+            notifyTransition(key.identity(), observedChange);
         }
+        return result;
+    }
+
+    private static boolean isOlder(SharedCircuitSnapshot candidate, SharedCircuitSnapshot current) {
+        if (candidate.epoch() != current.epoch()) {
+            return candidate.epoch() < current.epoch();
+        }
+        return candidate.version() < current.version();
+    }
+
+    private static boolean sameVersion(SharedCircuitSnapshot candidate, SharedCircuitSnapshot current) {
+        return candidate.epoch() == current.epoch() && candidate.version() == current.version();
     }
 
     private void notifyTransition(CircuitIdentity identity, CircuitStateTransition transition) {
@@ -160,34 +215,30 @@ public final class SharedCircuitBreaker implements CircuitBreaker {
     }
 
     private final class ClosedPermit implements CircuitPermit {
-        private final CircuitIdentity identity;
-        private final CircuitPolicy policy;
+        private final CacheKey key;
         private final AtomicBoolean completed = new AtomicBoolean();
 
-        private ClosedPermit(CircuitIdentity identity, CircuitPolicy policy) {
-            this.identity = identity;
-            this.policy = policy;
+        private ClosedPermit(CacheKey key) {
+            this.key = key;
         }
 
         @Override
         public CompletionStage<Void> complete(CircuitOutcome outcome) {
             Objects.requireNonNull(outcome, "outcome must not be null");
             if (completed.compareAndSet(false, true) && outcome == CircuitOutcome.HEALTH_FAILURE) {
-                return recordHealthFailure(identity, policy);
+                return recordHealthFailure(key);
             }
             return CompletableFuture.completedFuture(null);
         }
     }
 
     private final class SharedPermit implements CircuitPermit {
-        private final CircuitIdentity identity;
-        private final CircuitPolicy policy;
+        private final CacheKey key;
         private final SharedCircuitProbe probe;
         private final AtomicBoolean completed = new AtomicBoolean();
 
-        private SharedPermit(CircuitIdentity identity, CircuitPolicy policy, SharedCircuitProbe probe) {
-            this.identity = identity;
-            this.policy = policy;
+        private SharedPermit(CacheKey key, SharedCircuitProbe probe) {
+            this.key = key;
             this.probe = probe;
         }
 
@@ -198,30 +249,47 @@ public final class SharedCircuitBreaker implements CircuitBreaker {
                 return CompletableFuture.completedFuture(null);
             }
             Instant now = clock.instant();
-            return store.completeProbe(identity, policy, probe, outcome, now)
-                .thenAccept(ignored -> cache.remove(identity));
+            CompletionStage<Void> completion;
+            try {
+                completion = store.completeProbe(key.identity(), key.policy(), probe, outcome, now);
+            } catch (RuntimeException error) {
+                cache.remove(key);
+                return CompletableFuture.completedFuture(null);
+            }
+            if (completion == null) {
+                cache.remove(key);
+                return CompletableFuture.completedFuture(null);
+            }
+            return completion.handle((ignored, error) -> {
+                cache.remove(key);
+                return null;
+            });
         }
     }
 
-    /** Coalesces concurrently observed closed-state failures; the first one flushes immediately. */
+    /** Coalesces concurrently observed closed-state failures at the same observation time; the first one flushes immediately. */
     private final class FailureFlush {
-        private final CircuitIdentity identity;
-        private final CircuitPolicy policy;
-        private int pending;
+        private final CacheKey key;
+        private final Deque<PendingBucket> pendingBuckets = new ArrayDeque<>();
         private boolean flushing;
-        private CompletableFuture<Void> active = new CompletableFuture<>();
 
-        private FailureFlush(CircuitIdentity identity, CircuitPolicy policy) {
-            this.identity = identity;
-            this.policy = policy;
+        private FailureFlush(CacheKey key) {
+            this.key = key;
         }
 
-        private CompletionStage<Void> record() {
+        private CompletionStage<Void> record(Instant observedAt) {
             FailureBatch batch = null;
             CompletableFuture<Void> result;
             synchronized (this) {
-                pending++;
-                result = active;
+                PendingBucket tail = pendingBuckets.peekLast();
+                if (tail != null && tail.observedAt.equals(observedAt)) {
+                    tail.count++;
+                    result = tail.completion;
+                } else {
+                    PendingBucket bucket = new PendingBucket(observedAt);
+                    pendingBuckets.addLast(bucket);
+                    result = bucket.completion;
+                }
                 if (!flushing) {
                     flushing = true;
                     batch = claimPending();
@@ -234,49 +302,91 @@ public final class SharedCircuitBreaker implements CircuitBreaker {
         }
 
         private FailureBatch claimPending() {
-            FailureBatch batch = new FailureBatch(pending, active);
-            pending = 0;
-            active = new CompletableFuture<>();
-            return batch;
+            PendingBucket head = pendingBuckets.pollFirst();
+            return new FailureBatch(head.count, head.observedAt, head.completion);
         }
 
-        private void flush(FailureBatch batch) {
-            store.recordHealthFailures(identity, policy, batch.failures(), clock.instant())
-                .whenComplete((snapshot, error) -> {
-                    if (error == null) {
-                        cache(identity, snapshot, clock.instant());
-                        batch.completion().complete(null);
-                    } else {
-                        batch.completion().completeExceptionally(error);
-                    }
-                    FailureBatch next = null;
-                    synchronized (this) {
-                        if (pending > 0) {
-                            next = claimPending();
-                        } else {
-                            flushing = false;
-                        }
-                    }
+        private void flush(FailureBatch initialBatch) {
+            FailureBatch batch = initialBatch;
+            while (batch != null) {
+                Instant startedAt = clock.instant();
+                CompletionStage<SharedCircuitSnapshot> stage;
+                try {
+                    stage = store.recordHealthFailures(
+                        key.identity(), key.policy(), batch.failures(), batch.observedAt());
+                } catch (RuntimeException error) {
+                    batch = finishBatchAndClaimNext(batch, null, error, startedAt);
+                    continue;
+                }
+                if (stage == null) {
+                    batch = finishBatchAndClaimNext(
+                        batch, null, new IllegalStateException("store returned null stage"), startedAt);
+                    continue;
+                }
+                FailureBatch currentBatch = batch;
+                stage.whenComplete((snapshot, error) -> {
+                    FailureBatch next = finishBatchAndClaimNext(currentBatch, snapshot, error, startedAt);
                     if (next != null) {
                         flush(next);
-                    } else {
-                        removeWhenIdle();
                     }
                 });
+                return;
+            }
+        }
+
+        private FailureBatch finishBatchAndClaimNext(
+            FailureBatch batch,
+            SharedCircuitSnapshot snapshot,
+            Throwable error,
+            Instant startedAt
+        ) {
+            if (error == null && snapshot != null) {
+                cache(key, snapshot, startedAt);
+            } else {
+                // Evict cached state so subsequent admissions consult the store and fail closed if still unavailable.
+                cache.remove(key);
+            }
+            // Bookkeeping errors must not replace the caller's workload result.
+            batch.completion().complete(null);
+            FailureBatch next = null;
+            synchronized (this) {
+                if (!pendingBuckets.isEmpty()) {
+                    next = claimPending();
+                } else {
+                    flushing = false;
+                }
+            }
+            if (next == null) {
+                removeWhenIdle();
+            }
+            return next;
         }
 
         private void removeWhenIdle() {
             synchronized (failureFlushLock) {
                 synchronized (this) {
-                    if (!flushing && pending == 0) {
-                        failureFlushes.remove(identity, this);
+                    if (!flushing && pendingBuckets.isEmpty()) {
+                        failureFlushes.remove(key, this);
                     }
                 }
             }
         }
 
-        private record FailureBatch(int failures, CompletableFuture<Void> completion) {
+        private static final class PendingBucket {
+            private final Instant observedAt;
+            private int count = 1;
+            private final CompletableFuture<Void> completion = new CompletableFuture<>();
+
+            private PendingBucket(Instant observedAt) {
+                this.observedAt = observedAt;
+            }
         }
+
+        private record FailureBatch(int failures, Instant observedAt, CompletableFuture<Void> completion) {
+        }
+    }
+
+    private record CacheKey(CircuitIdentity identity, CircuitPolicy policy) {
     }
 
     private record CachedSnapshot(SharedCircuitSnapshot snapshot, Instant observedAt) {

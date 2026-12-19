@@ -50,7 +50,7 @@ public record PipelineContractDescriptor(
         canonicalTypes = canonicalTypes == null ? Map.of() : canonicalTypes.entrySet().stream()
             .collect(java.util.stream.Collectors.toUnmodifiableMap(
                 Map.Entry::getKey,
-                entry -> Map.copyOf(entry.getValue())));
+                entry -> immutableMap(Objects.requireNonNull(entry.getValue(), "canonicalTypes entry value"))));
         canonicalCatalogFingerprint = canonicalCatalogFingerprint == null ? "" : canonicalCatalogFingerprint;
         composition = composition == null ? PipelineCompositionDescriptor.empty() : composition;
         importedDefinitions = importedDefinitions == null ? List.of() : List.copyOf(importedDefinitions);
