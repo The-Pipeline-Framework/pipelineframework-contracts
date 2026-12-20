@@ -28,6 +28,21 @@ class RuntimeAdaptersBlockingTest {
         assertEquals("tenant-1", result.tenant());
     }
 
+    @Test
+    void scheduledTasksCaptureCallerExecutionContext() throws Exception {
+        String caller = Thread.currentThread().getName();
+        RuntimeAdapters.setExecutionContext("tenant", "tenant-scheduled");
+
+        Result result = RuntimeAdapters.schedule(
+            () -> new Result(
+                Thread.currentThread().getName(),
+                RuntimeAdapters.executionContext("tenant", String.class)))
+            .toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        assertNotEquals(caller, result.thread());
+        assertEquals("tenant-scheduled", result.tenant());
+    }
+
     private record Result(String thread, String tenant) {
     }
 }

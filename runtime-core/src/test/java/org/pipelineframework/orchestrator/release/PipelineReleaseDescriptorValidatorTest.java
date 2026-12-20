@@ -276,6 +276,42 @@ class PipelineReleaseDescriptorValidatorTest {
         assertEmptyDirectory(destination);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"app/handler.jar", "lib/sub/handler.jar", "handler.jar"})
+    void rejectsNonLoadableLambdaZipEntryPackagePaths(String entryPackagePath) {
+        PipelineReleaseDeployment deployment = new PipelineReleaseDeployment(
+            "aws-lambda",
+            List.of(new PipelineReleaseDeployment.Entry(
+                "main", "orders", "orders", ".", "com.example.Handler", "http", List.of(), entryPackagePath)),
+            List.of(),
+            null);
+        PipelineReleaseDescriptor descriptor = new PipelineReleaseDescriptor(
+            2, "orders", contract().contractVersion(), "release-1", "orders",
+            List.of(new PipelineReleaseArtifactDescriptor(
+                "orders", "lambda-zip", "maven:example:orders:zip:1.0.0", digest('a'),
+                List.of("Validate"), List.of("local", "rest"))),
+            deployment);
+        assertThrows(IllegalArgumentException.class, () -> validator.validate(descriptor));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {".", "lib/handler.jar"})
+    void acceptsLoadableLambdaZipEntryPackagePaths(String entryPackagePath) {
+        PipelineReleaseDeployment deployment = new PipelineReleaseDeployment(
+            "aws-lambda",
+            List.of(new PipelineReleaseDeployment.Entry(
+                "main", "orders", "orders", ".", "com.example.Handler", "http", List.of(), entryPackagePath)),
+            List.of(),
+            null);
+        PipelineReleaseDescriptor descriptor = new PipelineReleaseDescriptor(
+            2, "orders", contract().contractVersion(), "release-1", "orders",
+            List.of(new PipelineReleaseArtifactDescriptor(
+                "orders", "lambda-zip", "maven:example:orders:zip:1.0.0", digest('a'),
+                List.of("Validate"), List.of("local", "rest"))),
+            deployment);
+        validator.validate(descriptor);
+    }
+
     private IllegalArgumentException resolveInvalidArchive(String entry) throws Exception {
         Path artifact = archive(temporaryDirectory.resolve("invalid.jar"), entry);
         PipelineReleaseDescriptor descriptor = descriptor(

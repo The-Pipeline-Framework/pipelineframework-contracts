@@ -88,7 +88,9 @@ public final class RuntimeAdapters {
     }
 
     public static <T> java.util.concurrent.CompletionStage<T> schedule(Callable<T> task) {
-        return schedulerBoundary.schedule(task);
+        Callable<T> contextualized = executionContextCarrier.contextualize(
+            Objects.requireNonNull(task, "scheduled task must not be null"));
+        return schedulerBoundary.schedule(contextualized);
     }
 
     public static <T> T runInTransaction(java.util.concurrent.Callable<T> task) {

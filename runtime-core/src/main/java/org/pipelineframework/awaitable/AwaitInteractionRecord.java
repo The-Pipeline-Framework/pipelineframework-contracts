@@ -383,6 +383,12 @@ public record AwaitInteractionRecord(
         }
         boolean observed = status == AwaitInteractionStatus.COMPLETION_OBSERVED;
         boolean accepted = settlement == CommandDispatchSettlement.SUCCEEDED || settlement == CommandDispatchSettlement.AMBIGUOUS;
+        if (acknowledgementAwareCommandCallback() && deadlineEpochMs > nowEpochMs
+            && ((observed && accepted)
+                || (commandAcknowledgement.isPresent() && settlement != CommandDispatchSettlement.SUCCEEDED))) {
+            throw new IllegalStateException(
+                "Acknowledgement-aware Command completion requires acknowledgement and projected response");
+        }
         AwaitInteractionStatus next = deadlineEpochMs <= nowEpochMs ? AwaitInteractionStatus.TIMED_OUT
             : observed ? (accepted ? AwaitInteractionStatus.COMPLETED : AwaitInteractionStatus.FAILED)
             : accepted ? AwaitInteractionStatus.DISPATCHED

@@ -97,12 +97,16 @@ public final class PipelineReleaseDescriptorValidator {
                 throw new IllegalArgumentException("Duplicate deployment entry");
             var artifact = descriptor.artifacts().stream().filter(a -> a.artifactId().equals(entry.artifactId()))
                 .findFirst().orElseThrow(() -> new IllegalArgumentException("Unknown entry artifact " + entry.artifactId()));
-            if (!PipelineReleaseArtifactKind.fromWireValue(artifact.kind()).supportsJavaEntryAssociation())
+            var artifactKind = PipelineReleaseArtifactKind.fromWireValue(artifact.kind());
+            if (!artifactKind.supportsJavaEntryAssociation())
                 throw new IllegalArgumentException("Entry artifact has no supported Java package association verifier");
             executableArtifacts.add(entry.artifactId());
             requireText(entry.runtimeId(), "runtimeId");
             validatePackagePath(entry.packagePath());
             validatePackagePath(entry.entryPackagePath());
+            if (artifactKind == PipelineReleaseArtifactKind.LAMBDA_ZIP) {
+                validateLambdaEntryPackagePath(entry.entryPackagePath());
+            }
             String entryClass = requireText(entry.entryClass(), "entryClass");
             if (!entryClass.matches("[A-Za-z_$][A-Za-z0-9_$]*(\\.[A-Za-z_$][A-Za-z0-9_$]*)*"))
                 throw new IllegalArgumentException("entryClass must be a Java binary class name");
@@ -132,6 +136,14 @@ public final class PipelineReleaseDescriptorValidator {
         if (!path.equals(".") && (!path.endsWith(".jar") || path.startsWith("/") || path.contains("\\")
             || java.util.Arrays.stream(path.split("/", -1)).anyMatch(v -> v.isEmpty() || v.equals(".") || v.equals(".."))))
             throw new IllegalArgumentException("packagePath must be '.' or a safe exact nested JAR path");
+    }
+
+    /** Lambda's Java classloader only searches the ZIP root and direct lib/*.jar archives. */
+    private static void validateLambdaEntryPackagePath(String path) {
+        if (!path.equals(".") && !(path.startsWith("lib/") && path.indexOf('/', 4) < 0 && path.endsWith(".jar"))) {
+            throw new IllegalArgumentException(
+                "LAMBDA_ZIP entryPackagePath must be '.' or a direct lib/*.jar archive: " + path);
+        }
     }
 
     /** Restricts readiness data to the existing bounded serialized transition envelope. */

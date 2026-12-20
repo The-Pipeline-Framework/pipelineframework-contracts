@@ -185,6 +185,31 @@ class AwaitInteractionRecordTest {
         assertEquals("com.example.grpc.PipelineTypes.Output", record.transportOutputType());
     }
 
+    @Test
+    void rejectsLegacyAcceptedSettlementForAcknowledgementAwareObservedCompletion() {
+        AwaitInteractionRecord observed = new AwaitInteractionRecord(
+            "tenant1", "exec-1", "review", 0, "com.example.Output",
+            "interaction-id", "corr-id", "cause-id", "idem-key",
+            1L, AwaitInteractionStatus.COMPLETION_OBSERVED,
+            "request", null, "unit-1", null, null, null, null, "webhook",
+            Map.of("completionMode", "CONNECTOR_CALLBACK", "commandCompletionMode", "ACKNOWLEDGEMENT_REQUIRED"),
+            70_000L, 10_000L, 20_000L, Long.MAX_VALUE,
+            "com.example.Output", java.util.Optional.empty(), java.util.Optional.of("staged"));
+
+        assertThrows(IllegalStateException.class,
+            () -> observed.settleCommandDispatch(CommandDispatchSettlement.SUCCEEDED, 25_000L));
+        assertThrows(IllegalStateException.class,
+            () -> observed.settleCommandDispatch(CommandDispatchSettlement.AMBIGUOUS, 25_000L));
+
+        AwaitInteractionRecord failed = observed.settleCommandDispatch(CommandDispatchSettlement.TERMINAL, 25_000L);
+        assertEquals(AwaitInteractionStatus.FAILED, failed.status());
+        assertTrue(observed.permitsCommandCompletionReplacement(failed));
+
+        AwaitInteractionRecord timedOut = observed.settleCommandDispatch(CommandDispatchSettlement.SUCCEEDED, 70_000L);
+        assertEquals(AwaitInteractionStatus.TIMED_OUT, timedOut.status());
+        assertTrue(observed.permitsCommandCompletionReplacement(timedOut));
+    }
+
     private static AwaitInteractionRecord sampleRecord() {
         return new AwaitInteractionRecord(
             "tenant1", "exec-1", "review", 0, "com.example.Output",
