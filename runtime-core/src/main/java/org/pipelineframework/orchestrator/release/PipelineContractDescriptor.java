@@ -30,7 +30,8 @@ public record PipelineContractDescriptor(
     List<Map<String, Object>> capabilityImports,
     List<Map<String, Object>> httpPayloadBoundaries,
     Map<String, Object> rootBoundary,
-    PipelinePlacementDescriptor placement
+    PipelinePlacementDescriptor placement,
+    Map<String, Object> inboundEvent
 ) {
     public static final int CURRENT_SCHEMA_VERSION = 3;
     public static final String RESOURCE_PATH = "META-INF/pipeline/pipeline-contract.json";
@@ -90,8 +91,22 @@ public record PipelineContractDescriptor(
                 "outputCanonicalTypeId", rootBoundary.get("outputCanonicalTypeId"));
         }
         placement = placement == null ? PipelinePlacementDescriptor.empty() : placement;
+        if (inboundEvent == null || inboundEvent.isEmpty()) {
+            inboundEvent = Map.of();
+        } else {
+            for (Map.Entry<String, Object> field : inboundEvent.entrySet()) {
+                if (field.getKey() == null || field.getValue() == null) {
+                    throw new IllegalArgumentException("inboundEvent metadata "
+                        + field.getKey() + " must not be null");
+                }
+            }
+            inboundEvent = immutableMap(inboundEvent);
+        }
         if (schemaVersion < 3 && placement.present()) {
             throw new IllegalArgumentException("Pipeline placement requires contract schemaVersion 3");
+        }
+        if (schemaVersion < 3 && !inboundEvent.isEmpty()) {
+            throw new IllegalArgumentException("Inbound event metadata requires contract schemaVersion 3");
         }
         if (schemaVersion < 3 && !httpPayloadBoundaries.isEmpty()) {
             throw new IllegalArgumentException("HTTP payload boundaries require contract schemaVersion 3");
@@ -115,6 +130,21 @@ public record PipelineContractDescriptor(
         } catch (NumberFormatException invalid) {
             return false;
         }
+    }
+
+    /** Compatibility constructor for contracts predating compiled inbound event trigger metadata. */
+    public PipelineContractDescriptor(
+        int schemaVersion, String pipelineId, String contractVersion, String contractHash,
+        String platform, String transport, String module, boolean pluginHost, String runtimeLayout,
+        List<PipelineBundleStepDescriptor> steps, PipelineBundleCapabilities capabilities,
+        Map<String, Map<String, Object>> canonicalTypes, String canonicalCatalogFingerprint,
+        PipelineCompositionDescriptor composition, List<ImportedPipelineDefinitionDescriptor> importedDefinitions,
+        List<Map<String, Object>> capabilityImports, List<Map<String, Object>> httpPayloadBoundaries,
+        Map<String, Object> rootBoundary, PipelinePlacementDescriptor placement
+    ) {
+        this(schemaVersion, pipelineId, contractVersion, contractHash, platform, transport, module, pluginHost,
+            runtimeLayout, steps, capabilities, canonicalTypes, canonicalCatalogFingerprint, composition,
+            importedDefinitions, capabilityImports, httpPayloadBoundaries, rootBoundary, placement, Map.of());
     }
 
     /** Compatibility constructor for contracts predating compiled placement metadata. */

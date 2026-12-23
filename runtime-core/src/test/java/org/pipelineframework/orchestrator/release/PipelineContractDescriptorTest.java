@@ -38,7 +38,8 @@ class PipelineContractDescriptorTest {
                 "capabilityImports",
                 "httpPayloadBoundaries",
                 "rootBoundary",
-                "placement"),
+                "placement",
+                "inboundEvent"),
             Arrays.stream(PipelineContractDescriptor.class.getRecordComponents())
                 .map(RecordComponent::getName)
                 .toList());
@@ -168,6 +169,60 @@ class PipelineContractDescriptorTest {
         assertThrows(IllegalArgumentException.class, () -> new PipelineContractDescriptor(2, "example", "v", "hash",
             "FUNCTION", "REST", "module", false, "PIPELINE_RUNTIME", List.of(), PipelineBundleCapabilities.defaults(),
             Map.of(), "", PipelineCompositionDescriptor.empty(), List.of(), List.of(), descriptor.httpPayloadBoundaries()));
+    }
+
+    @Test
+    void inboundEventMetadataIsDeeplyImmutableRequiresSchemaThreeAndDefaultsEmptyForLegacyConstructors() {
+        var nestedHeaders = new java.util.ArrayList<>(List.of("Stripe-Event-Id"));
+        var inbound = new LinkedHashMap<String, Object>();
+        inbound.put("binding", "stripe");
+        inbound.put("eventId", "invoice.paid");
+        inbound.put("eventVersion", 1);
+        inbound.put("canonicalType", "StripeEvent");
+        inbound.put("authenticator", "hmac_sha256");
+        inbound.put("route", "/pipeline/events/stripe/invoice.paid");
+        inbound.put("headers", nestedHeaders);
+
+        var descriptor = new PipelineContractDescriptor(3, "example", "v", "hash", "FUNCTION", "REST",
+            "module", false, "PIPELINE_RUNTIME", List.of(), PipelineBundleCapabilities.defaults(),
+            Map.of(), "", PipelineCompositionDescriptor.empty(), List.of(), List.of(), List.of(),
+            Map.of(), PipelinePlacementDescriptor.empty(), inbound);
+        inbound.clear();
+        nestedHeaders.clear();
+
+        assertEquals("stripe", descriptor.inboundEvent().get("binding"));
+        assertEquals(List.of("Stripe-Event-Id"), descriptor.inboundEvent().get("headers"));
+        assertThrows(UnsupportedOperationException.class, () -> descriptor.inboundEvent().clear());
+        assertThrows(UnsupportedOperationException.class,
+            () -> ((List<?>) descriptor.inboundEvent().get("headers")).clear());
+
+        // Null/empty normalization and compatibility constructors default to empty immutable map.
+        var nullInbound = new PipelineContractDescriptor(3, "example", "v", "hash", "FUNCTION", "REST",
+            "module", false, "PIPELINE_RUNTIME", List.of(), PipelineBundleCapabilities.defaults(),
+            Map.of(), "", PipelineCompositionDescriptor.empty(), List.of(), List.of(), List.of(),
+            Map.of(), PipelinePlacementDescriptor.empty(), null);
+        assertEquals(Map.of(), nullInbound.inboundEvent());
+        var legacy19Arg = new PipelineContractDescriptor(3, "example", "v", "hash", "FUNCTION", "REST",
+            "module", false, "PIPELINE_RUNTIME", List.of(), PipelineBundleCapabilities.defaults(),
+            Map.of(), "", PipelineCompositionDescriptor.empty(), List.of(), List.of(), List.of(),
+            Map.of(), PipelinePlacementDescriptor.empty());
+        assertEquals(Map.of(), legacy19Arg.inboundEvent());
+        assertEquals(Map.of(), PipelineContractDescriptor.localFallback().inboundEvent());
+
+        // Schema < 3 rejects non-empty inboundEvent.
+        assertThrows(IllegalArgumentException.class, () -> new PipelineContractDescriptor(2, "example", "v", "hash",
+            "FUNCTION", "REST", "module", false, "PIPELINE_RUNTIME", List.of(), PipelineBundleCapabilities.defaults(),
+            Map.of(), "", PipelineCompositionDescriptor.empty(), List.of(), List.of(), List.of(),
+            Map.of(), PipelinePlacementDescriptor.empty(), descriptor.inboundEvent()));
+
+        // Null values fail closed with field context.
+        var nullValue = new LinkedHashMap<String, Object>();
+        nullValue.put("route", null);
+        var failure = assertThrows(IllegalArgumentException.class, () -> new PipelineContractDescriptor(3, "example",
+            "v", "hash", "FUNCTION", "REST", "module", false, "PIPELINE_RUNTIME", List.of(),
+            PipelineBundleCapabilities.defaults(), Map.of(), "", PipelineCompositionDescriptor.empty(),
+            List.of(), List.of(), List.of(), Map.of(), PipelinePlacementDescriptor.empty(), nullValue));
+        org.junit.jupiter.api.Assertions.assertTrue(failure.getMessage().contains("inboundEvent"));
     }
 
     @Test

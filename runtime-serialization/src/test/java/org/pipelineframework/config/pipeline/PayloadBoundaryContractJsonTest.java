@@ -86,4 +86,39 @@ class PayloadBoundaryContractJsonTest {
         assertTrue(descriptor.placement().present());
         assertEquals(placement, PipelineJson.mapper().valueToTree(descriptor).get("placement"));
     }
+
+    @Test void retainsCompilerEmittedInboundEventWithoutChangingLegacyWireShape() throws Exception {
+        var original = (tools.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(fixture());
+        original.put("schemaVersion", 3);
+        var inboundEvent = original.putObject("inboundEvent");
+        inboundEvent.put("authenticator", "hmac_sha256");
+        inboundEvent.put("binding", "stripe");
+        inboundEvent.put("canonicalType", "StripeEvent");
+        inboundEvent.put("eventId", "invoice.paid");
+        inboundEvent.put("eventVersion", 1);
+        inboundEvent.put("idempotencyExtractor", "header:Stripe-Event-Id");
+        inboundEvent.put("provider", "stripe.api@1");
+        inboundEvent.put("providerVersion", "1.0.0");
+        inboundEvent.put("route", "/pipeline/events/stripe/invoice.paid");
+
+        var descriptor = PipelineJson.mapper().treeToValue(original, PipelineContractDescriptor.class);
+        assertEquals("stripe", descriptor.inboundEvent().get("binding"));
+        assertEquals("/pipeline/events/stripe/invoice.paid", descriptor.inboundEvent().get("route"));
+        var restored = PipelineJson.mapper().valueToTree(descriptor);
+        assertEquals(inboundEvent, restored.get("inboundEvent"));
+
+        var legacy = (tools.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(fixture());
+        legacy.remove("httpPayloadBoundaries");
+        var legacyDescriptor = PipelineJson.mapper().treeToValue(legacy, PipelineContractDescriptor.class);
+        assertTrue(legacyDescriptor.inboundEvent().isEmpty());
+        assertFalse(PipelineJson.mapper().valueToTree(legacyDescriptor).has("inboundEvent"),
+            "absent inboundEvent metadata must not alter retained Release fingerprints");
+
+        var invalidSchema = (tools.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(fixture());
+        invalidSchema.remove("httpPayloadBoundaries");
+        invalidSchema.put("schemaVersion", 2);
+        invalidSchema.set("inboundEvent", inboundEvent);
+        assertThrows(RuntimeException.class,
+            () -> PipelineJson.mapper().treeToValue(invalidSchema, PipelineContractDescriptor.class));
+    }
 }
