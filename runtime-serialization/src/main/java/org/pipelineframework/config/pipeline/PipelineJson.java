@@ -131,6 +131,9 @@ public final class PipelineJson {
             value = JsonInclude.Include.CUSTOM,
             valueFilter = EmptyPlacementFilter.class)
         abstract org.pipelineframework.orchestrator.release.PipelinePlacementDescriptor placement();
+
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        abstract java.util.Map<String, Object> inboundEvent();
     }
 
     private static final class EmptyPlacementFilter {
