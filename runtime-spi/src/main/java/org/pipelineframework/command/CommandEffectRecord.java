@@ -241,13 +241,28 @@ public record CommandEffectRecord(
         CommandOutcomeSnapshot snapshot,
         long nowEpochMs
     ) {
+        return failedWithStatus(
+            attemptId,
+            failureStatus,
+            failure == null ? null : failure.getClass().getName(),
+            failure == null ? null : failure.getMessage(),
+            snapshot,
+            nowEpochMs);
+    }
+
+    public CommandEffectRecord failedWithStatus(
+        String attemptId,
+        CommandEffectStatus failureStatus,
+        String recordedErrorClass,
+        String recordedErrorMessage,
+        CommandOutcomeSnapshot snapshot,
+        long nowEpochMs
+    ) {
         requireCurrentAttempt(attemptId, CommandEffectStatus.DISPATCHING);
-        String failureClass = failure == null ? null : failure.getClass().getName();
-        String failureMessage = failure == null ? null : failure.getMessage();
         Optional<CommandOutcomeSnapshot> recordedOutcome = Optional.ofNullable(snapshot);
         return copyWithCurrentAttempt(
-            currentAttempt().failed(failureStatus, failure, snapshot, nowEpochMs),
-            failureStatus, output, failureClass, failureMessage, recordedOutcome, nowEpochMs);
+            currentAttempt().failed(failureStatus, recordedErrorClass, recordedErrorMessage, snapshot, nowEpochMs),
+            failureStatus, output, recordedErrorClass, recordedErrorMessage, recordedOutcome, nowEpochMs);
     }
 
     private CommandEffectRecord copyWithCurrentAttempt(

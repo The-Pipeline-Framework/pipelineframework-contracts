@@ -69,6 +69,40 @@ class PipelineReleaseRuntimeCapabilitiesTest {
         assertThrows(IllegalArgumentException.class, () -> verify(path, null, List.of(query), new String(both.encode()).replace("queryCaptureStore.provider=dynamo", "queryCaptureStore.provider=memory")));
     }
 
+    @Test void verifiesCoordinatorCommandEffectsAndRejectsProviderMismatches() throws Exception {
+        String coordinatorCap = PipelineReleaseRuntimeCapabilities.COMMAND_EFFECT_COORDINATOR;
+        String dynamoCap = PipelineReleaseRuntimeCapabilities.COMMAND_EFFECT_DYNAMODB;
+        String queryCap = PipelineReleaseRuntimeCapabilities.QUERY_CAPTURE_DYNAMODB;
+        var coordinatorSel = new PipelineReleaseRuntimeCapabilities.Selection(
+            "coordinator", List.of("org.pipelineframework.command.RestCommandEffectStore"), true);
+        var coordinatorOnly = new PipelineReleaseRuntimeCapabilities(1, Map.of(coordinatorCap, coordinatorSel));
+        byte[] encoded = coordinatorOnly.encode();
+        var parsed = PipelineReleaseRuntimeCapabilities.parse(encoded);
+        assertEquals(coordinatorOnly, parsed);
+        assertEquals("coordinator", parsed.requireRecoverable(coordinatorCap).provider());
+        assertThrows(IllegalArgumentException.class, () -> parsed.requireRecoverable(dynamoCap));
+        assertThrows(IllegalArgumentException.class,
+            () -> PipelineReleaseRuntimeCapabilities.parse(FACT.getBytes()).requireRecoverable(coordinatorCap));
+
+        assertThrows(IllegalArgumentException.class, () -> new PipelineReleaseRuntimeCapabilities(1, Map.of(
+            coordinatorCap, coordinatorSel,
+            dynamoCap, new PipelineReleaseRuntimeCapabilities.Selection("dynamo", List.of("example.DynamoStore"), true))).encode());
+        assertThrows(IllegalArgumentException.class, () -> new PipelineReleaseRuntimeCapabilities(1, Map.of(
+            coordinatorCap, new PipelineReleaseRuntimeCapabilities.Selection("dynamo", List.of("example.DynamoStore"), true))).encode());
+        assertThrows(IllegalArgumentException.class, () -> new PipelineReleaseRuntimeCapabilities(1, Map.of(
+            dynamoCap, coordinatorSel)).encode());
+
+        String path = "lib/application.jar";
+        verify(path, null, List.of(coordinatorCap), new String(encoded));
+        assertThrows(IllegalArgumentException.class, () -> verify(path, null, List.of(dynamoCap), new String(encoded)));
+        assertThrows(IllegalArgumentException.class, () -> verify(path, null, List.of(coordinatorCap), FACT));
+
+        var querySel = new PipelineReleaseRuntimeCapabilities.Selection("dynamo", List.of("example.DurableQueryStore"), true);
+        var combined = new PipelineReleaseRuntimeCapabilities(1, Map.of(coordinatorCap, coordinatorSel, queryCap, querySel));
+        assertEquals(combined, PipelineReleaseRuntimeCapabilities.parse(combined.encode()));
+        verify(path, null, List.of(coordinatorCap, queryCap), new String(combined.encode()));
+    }
+
     private void verify(String path, String facts, boolean required, String rootFacts) throws Exception {
         verify(path, facts, required ? List.of(PipelineReleaseRuntimeCapabilities.COMMAND_EFFECT_DYNAMODB) : List.of(), rootFacts);
     }

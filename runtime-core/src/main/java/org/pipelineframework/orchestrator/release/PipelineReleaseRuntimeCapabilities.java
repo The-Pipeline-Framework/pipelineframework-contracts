@@ -14,11 +14,13 @@ import java.util.Properties;
 public record PipelineReleaseRuntimeCapabilities(int schemaVersion, Map<String, Selection> capabilities) {
     public static final String RESOURCE_PATH = "META-INF/tpf/runtime-capabilities.properties";
     public static final String COMMAND_EFFECT_DYNAMODB = "aws:dynamodb:command-effects";
+    public static final String COMMAND_EFFECT_COORDINATOR = "tpf:coordinator:command-effects";
     public static final String QUERY_CAPTURE_DYNAMODB = "aws:dynamodb:query-capture";
     public static final int MAX_BYTES = 16 * 1024;
-    private static final List<Map.Entry<String, String>> STORE_FIELDS = List.of(
-        Map.entry(COMMAND_EFFECT_DYNAMODB, "commandEffectStore"),
-        Map.entry(QUERY_CAPTURE_DYNAMODB, "queryCaptureStore"));
+    private static final String COMMAND_EFFECT_PREFIX = "commandEffectStore";
+    private static final String QUERY_CAPTURE_PREFIX = "queryCaptureStore";
+    private static final String DYNAMO_PROVIDER = "dynamo";
+    private static final String COORDINATOR_PROVIDER = "coordinator";
     /** Validates the bounded schema and snapshots selected implementation facts. */
     public PipelineReleaseRuntimeCapabilities {
         if (schemaVersion != 1) throw new IllegalArgumentException("Unsupported runtime capability facts schema");
@@ -39,8 +41,9 @@ public record PipelineReleaseRuntimeCapabilities(int schemaVersion, Map<String, 
     /** Rejects absent, ambiguous, unsupported or non-recoverable selections for a required store. */
     public Selection requireRecoverable(String capability) {
         var selection = capabilities.get(capability);
+        String requiredProvider = expectedProvider(capability);
         if (selection == null || !selection.recoverySupported() || selection.selectedBeans().size() != 1
-            || (isStoreCapability(capability) && !"dynamo".equals(selection.provider())))
+            || (requiredProvider != null && !requiredProvider.equals(selection.provider())))
             throw new IllegalArgumentException("Package does not provide the required recoverable runtime capability " + capability);
         return selection;
     }
@@ -60,43 +63,84 @@ public record PipelineReleaseRuntimeCapabilities(int schemaVersion, Map<String, 
             throw new IllegalArgumentException("Unsupported runtime capability facts schema");
         remaining.remove("schemaVersion");
         var selected = new HashMap<String, Selection>();
-        for (var store : STORE_FIELDS) {
-            String prefix = store.getValue();
-            String provider = values.getProperty(prefix + ".provider");
-            if (provider == null) continue;
-            String recovery = values.getProperty(prefix + ".recoverySupported");
-            String beans = values.getProperty(prefix + ".selectedBeans");
-            if (beans == null || (!"true".equals(recovery) && !"false".equals(recovery)))
-                throw new IllegalArgumentException("Incomplete or invalid runtime capability facts for " + prefix);
-            selected.put(store.getKey(), new Selection(provider, beans.isEmpty() ? List.of() : List.of(beans.split(",", -1)),
-                Boolean.parseBoolean(recovery)));
-            remaining.removeAll(List.of(prefix + ".provider", prefix + ".selectedBeans", prefix + ".recoverySupported"));
-        }
+        parseStore(values, remaining, selected, COMMAND_EFFECT_PREFIX, null);
+        parseStore(values, remaining, selected, QUERY_CAPTURE_PREFIX, QUERY_CAPTURE_DYNAMODB);
         if (selected.isEmpty() || !remaining.isEmpty())
             throw new IllegalArgumentException("Unsupported runtime capability facts fields");
         return new PipelineReleaseRuntimeCapabilities(1, selected);
     }
+
+    private static void parseStore(
+        Properties values,
+        HashSet<String> remaining,
+        HashMap<String, Selection> selected,
+        String prefix,
+        String fixedCapability
+    ) {
+        String provider = values.getProperty(prefix + ".provider");
+        if (provider == null) return;
+        String recovery = values.getProperty(prefix + ".recoverySupported");
+        String beans = values.getProperty(prefix + ".selectedBeans");
+        if (beans == null || (!"true".equals(recovery) && !"false".equals(recovery)))
+            throw new IllegalArgumentException("Incomplete or invalid runtime capability facts for " + prefix);
+        String capability = fixedCapability != null
+            ? fixedCapability
+            : (COORDINATOR_PROVIDER.equals(provider) ? COMMAND_EFFECT_COORDINATOR : COMMAND_EFFECT_DYNAMODB);
+        selected.put(capability, new Selection(provider, beans.isEmpty() ? List.of() : List.of(beans.split(",", -1)),
+            Boolean.parseBoolean(recovery)));
+        remaining.removeAll(List.of(prefix + ".provider", prefix + ".selectedBeans", prefix + ".recoverySupported"));
+    }
+
     /** Deterministic owner output; no timestamps, escaping or environment values. */
     public byte[] encode() {
         if (capabilities.isEmpty() || capabilities.keySet().stream().anyMatch(capability -> !isStoreCapability(capability)))
             throw new IllegalArgumentException("Unsupported runtime capability output fields");
+        boolean hasDynamoCommand = capabilities.containsKey(COMMAND_EFFECT_DYNAMODB);
+        boolean hasCoordinatorCommand = capabilities.containsKey(COMMAND_EFFECT_COORDINATOR);
+        if (hasDynamoCommand && hasCoordinatorCommand)
+            throw new IllegalArgumentException("Cannot encode multiple Command effect store capabilities");
         var output = new StringBuilder("schemaVersion=1\n");
-        for (var store : STORE_FIELDS) {
-            var selected = capabilities.get(store.getKey());
-            if (selected == null) continue;
-            String prefix = store.getValue();
-            output.append(prefix).append(".provider=").append(selected.provider()).append('\n');
-            output.append(prefix).append(".selectedBeans=")
-                .append(String.join(",", selected.selectedBeans().stream().sorted().toList())).append('\n');
-            output.append(prefix).append(".recoverySupported=").append(selected.recoverySupported()).append('\n');
+        if (hasCoordinatorCommand) {
+            var selected = capabilities.get(COMMAND_EFFECT_COORDINATOR);
+            if (!COORDINATOR_PROVIDER.equals(selected.provider()))
+                throw new IllegalArgumentException("Coordinator Command effect capability requires coordinator provider");
+            appendStore(output, COMMAND_EFFECT_PREFIX, selected);
+        } else if (hasDynamoCommand) {
+            var selected = capabilities.get(COMMAND_EFFECT_DYNAMODB);
+            if (COORDINATOR_PROVIDER.equals(selected.provider()))
+                throw new IllegalArgumentException("DynamoDB Command effect capability cannot use coordinator provider");
+            appendStore(output, COMMAND_EFFECT_PREFIX, selected);
+        }
+        var querySelected = capabilities.get(QUERY_CAPTURE_DYNAMODB);
+        if (querySelected != null) {
+            appendStore(output, QUERY_CAPTURE_PREFIX, querySelected);
         }
         byte[] bytes = output.toString().getBytes(StandardCharsets.UTF_8);
         if (bytes.length > MAX_BYTES) throw new IllegalArgumentException("Runtime capability facts exceed supported size limit");
         return bytes;
     }
 
+    private static void appendStore(StringBuilder output, String prefix, Selection selected) {
+        output.append(prefix).append(".provider=").append(selected.provider()).append('\n');
+        output.append(prefix).append(".selectedBeans=")
+            .append(String.join(",", selected.selectedBeans().stream().sorted().toList())).append('\n');
+        output.append(prefix).append(".recoverySupported=").append(selected.recoverySupported()).append('\n');
+    }
+
+    private static String expectedProvider(String capability) {
+        if (COMMAND_EFFECT_DYNAMODB.equals(capability) || QUERY_CAPTURE_DYNAMODB.equals(capability)) {
+            return DYNAMO_PROVIDER;
+        }
+        if (COMMAND_EFFECT_COORDINATOR.equals(capability)) {
+            return COORDINATOR_PROVIDER;
+        }
+        return null;
+    }
+
     /** Identifies the finite store requirements whose recovery evidence is understood here. */
     static boolean isStoreCapability(String capability) {
-        return STORE_FIELDS.stream().anyMatch(store -> store.getKey().equals(capability));
+        return COMMAND_EFFECT_DYNAMODB.equals(capability)
+            || COMMAND_EFFECT_COORDINATOR.equals(capability)
+            || QUERY_CAPTURE_DYNAMODB.equals(capability);
     }
 }
