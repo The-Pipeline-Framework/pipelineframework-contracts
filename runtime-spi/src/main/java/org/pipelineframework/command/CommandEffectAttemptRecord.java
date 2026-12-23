@@ -126,6 +126,7 @@ public record CommandEffectAttemptRecord(
             CommandEffectStatus.SUCCEEDED,
             Optional.ofNullable(commandOutput),
             null,
+            null,
             snapshot,
             nowEpochMs);
     }
@@ -136,13 +137,35 @@ public record CommandEffectAttemptRecord(
         CommandOutcomeSnapshot snapshot,
         long nowEpochMs
     ) {
-        return terminal(failureStatus, Optional.empty(), failure, snapshot, nowEpochMs);
+        return failed(
+            failureStatus,
+            failure == null ? null : failure.getClass().getName(),
+            failure == null ? null : failure.getMessage(),
+            snapshot,
+            nowEpochMs);
+    }
+
+    public CommandEffectAttemptRecord failed(
+        CommandEffectStatus failureStatus,
+        String recordedErrorClass,
+        String recordedErrorMessage,
+        CommandOutcomeSnapshot snapshot,
+        long nowEpochMs
+    ) {
+        return terminal(
+            failureStatus,
+            Optional.empty(),
+            recordedErrorClass,
+            recordedErrorMessage,
+            snapshot,
+            nowEpochMs);
     }
 
     private CommandEffectAttemptRecord terminal(
         CommandEffectStatus terminalStatus,
         Optional<Object> terminalOutput,
-        Throwable failure,
+        String recordedErrorClass,
+        String recordedErrorMessage,
         CommandOutcomeSnapshot snapshot,
         long nowEpochMs
     ) {
@@ -154,8 +177,8 @@ public record CommandEffectAttemptRecord(
             purpose,
             terminalStatus,
             terminalOutput,
-            failure == null ? null : failure.getClass().getName(),
-            failure == null ? null : failure.getMessage(),
+            recordedErrorClass,
+            recordedErrorMessage,
             Optional.ofNullable(snapshot),
             reason,
             createdAtEpochMs,
