@@ -203,4 +203,31 @@ public interface PersistenceProvider<T> {
     default ThreadSafety threadSafety() {
         return ThreadSafety.SAFE;
     }
+
+    /**
+     * Indicates whether this provider executes blocking I/O and must be offloaded away from a
+     * reactive event-loop thread before invocation.
+     *
+     * <p>Default implementation returns {@code false} for non-blocking reactive providers.</p>
+     *
+     * @return {@code true} when execution should be offloaded to a blocking worker context
+     */
+    default boolean isBlocking() {
+        return false;
+    }
+
+    /**
+     * Classifies a native persistence failure into a provider-neutral {@link PersistenceFailureKind}.
+     *
+     * <p>Providers should classify primary-key duplicates, secondary unique violations, and
+     * transient driver failures explicitly so core persistence orchestration remains free of
+     * database-specific exception coupling. Default implementation returns
+     * {@link PersistenceFailureKind#UNKNOWN}.</p>
+     *
+     * @param failure non-null failure thrown during persistence
+     * @return semantic failure classification
+     */
+    default PersistenceFailureKind classifyFailure(Throwable failure) {
+        return PersistenceFailureKind.UNKNOWN;
+    }
 }

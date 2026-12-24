@@ -68,6 +68,8 @@ class PersistenceProviderBatchDefaultTest {
         assertFalse(provider.supportsBatch());
         assertFalse(provider.supportsNativeIgnore());
         assertFalse(provider.supportsNativeUpsert());
+        assertFalse(provider.isBlocking());
+        assertEquals(PersistenceFailureKind.UNKNOWN, provider.classifyFailure(new RuntimeException("boom")));
     }
 
     @Test
