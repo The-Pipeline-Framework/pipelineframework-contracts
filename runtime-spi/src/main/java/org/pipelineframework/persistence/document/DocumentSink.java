@@ -157,8 +157,14 @@ public interface DocumentSink {
     /**
      * Writes a dynamically typed wire scalar produced by a custom {@link DocumentCodec}.
      *
+     * <p>Every provider accepts {@code null}, {@link String}, {@link Boolean}, {@link Integer},
+     * {@link Long}, {@link Double}, {@link BigDecimal}, {@link Instant}, {@link LocalDate},
+     * {@link LocalDateTime}, {@link OffsetDateTime}, {@link UUID}, and {@code byte[]}. Providers
+     * reject unsupported runtime types with {@link IllegalArgumentException}.</p>
+     *
      * @param name non-null field name
-     * @param value nullable wire value (supported scalar types)
+     * @param value nullable wire value using one of the supported scalar types listed above
+     * @throws IllegalArgumentException if {@code value} is not a supported wire scalar type
      */
     void putValue(String name, Object value);
 }

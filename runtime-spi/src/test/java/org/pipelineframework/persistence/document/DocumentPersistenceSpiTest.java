@@ -257,6 +257,18 @@ class DocumentPersistenceSpiTest {
             List.of(
                 new DocumentFieldSpec("id", true, false),
                 new DocumentFieldSpec("id", false, false))));
+        // id listed in idFields but field.idField() == false
+        assertThrows(IllegalArgumentException.class, () -> new DocumentCollectionSpec(
+            "orders",
+            List.of("id"),
+            List.of(new DocumentFieldSpec("id", false, false))));
+        // field marked idField() == true but omitted from idFields
+        assertThrows(IllegalArgumentException.class, () -> new DocumentCollectionSpec(
+            "orders",
+            List.of("id"),
+            List.of(
+                new DocumentFieldSpec("id", true, false),
+                new DocumentFieldSpec("tenantId", true, false))));
     }
 
     @Test

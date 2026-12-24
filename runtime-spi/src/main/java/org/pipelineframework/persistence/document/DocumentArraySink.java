@@ -59,5 +59,14 @@ public interface DocumentArraySink {
 
     void addArray(Consumer<DocumentArraySink> writer);
 
+    /**
+     * Appends a dynamically typed wire scalar produced by a custom {@link DocumentCodec}.
+     *
+     * <p>Accepts the same wire scalar types defined by {@link DocumentSink#putValue(String, Object)};
+     * providers reject unsupported runtime types with {@link IllegalArgumentException}.</p>
+     *
+     * @param value nullable wire value using a supported scalar type
+     * @throws IllegalArgumentException if {@code value} is not a supported wire scalar type
+     */
     void addValue(Object value);
 }
