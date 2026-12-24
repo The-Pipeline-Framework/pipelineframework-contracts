@@ -77,6 +77,13 @@ public record DocumentCollectionSpec(
                     "Duplicate document ID field '" + idField + "' in collection '" + trimmed + "'");
             }
         }
+        for (DocumentFieldSpec field : fieldCopy) {
+            if (field.idField() != seenIds.contains(field.fieldName())) {
+                throw new IllegalArgumentException(
+                    "Document field '" + field.fieldName() + "' idField flag (" + field.idField()
+                        + ") does not match idFields declaration in collection '" + trimmed + "'");
+            }
+        }
         collectionName = trimmed;
         idFields = idCopy;
         fields = fieldCopy;
