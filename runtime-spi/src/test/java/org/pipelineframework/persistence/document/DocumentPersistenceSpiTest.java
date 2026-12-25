@@ -269,6 +269,49 @@ class DocumentPersistenceSpiTest {
             List.of(
                 new DocumentFieldSpec("id", true, false),
                 new DocumentFieldSpec("tenantId", true, false))));
+
+        assertEquals(Optional.empty(), spec.ttlField());
+
+        DocumentCollectionSpec withTtl = new DocumentCollectionSpec(
+            "ephemeral_orders",
+            List.of("id"),
+            List.of(
+                new DocumentFieldSpec("id", true, false),
+                new DocumentFieldSpec("expiresAt", false, true)),
+            Optional.of("expiresAt"));
+        assertEquals(Optional.of("expiresAt"), withTtl.ttlField());
+
+        assertThrows(NullPointerException.class, () -> new DocumentCollectionSpec(
+            "orders",
+            List.of("id"),
+            List.of(new DocumentFieldSpec("id", true, false)),
+            null));
+        assertThrows(IllegalArgumentException.class, () -> new DocumentCollectionSpec(
+            "orders",
+            List.of("id"),
+            List.of(new DocumentFieldSpec("id", true, false)),
+            Optional.of("   ")));
+        assertThrows(IllegalArgumentException.class, () -> new DocumentCollectionSpec(
+            "orders",
+            List.of("id"),
+            List.of(new DocumentFieldSpec("id", true, false)),
+            Optional.of("missingTtl")));
+        assertThrows(IllegalArgumentException.class, () -> new DocumentCollectionSpec(
+            "orders",
+            List.of("id"),
+            List.of(new DocumentFieldSpec("id", true, false)),
+            Optional.of("id")));
+    }
+
+    @Test
+    void documentSinkDefaultPutTtlEpochSecondsWritesWhenPresentAndOmitsWhenNull() {
+        MapDocumentSink sink = new MapDocumentSink();
+        sink.putTtlEpochSeconds("expiresAt", 1_777_000_000L);
+        sink.putTtlEpochSeconds("omittedTtl", null);
+
+        assertEquals(1_777_000_000L, sink.values.get("expiresAt"));
+        assertFalse(sink.values.containsKey("omittedTtl"));
+        assertThrows(NullPointerException.class, () -> sink.putTtlEpochSeconds(null, 1_777_000_000L));
     }
 
     @Test

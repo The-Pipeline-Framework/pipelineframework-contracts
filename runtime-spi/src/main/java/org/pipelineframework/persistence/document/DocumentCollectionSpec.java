@@ -19,6 +19,7 @@ package org.pipelineframework.persistence.document;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -26,21 +27,39 @@ import java.util.regex.Pattern;
  * Immutable specification of a target document collection for one persisted TPF snapshot type.
  *
  * @param collectionName validated target collection name
- * @param idFields ordered, non-empty list of document field names participating in {@code _id}
+ * @param idFields ordered, non-empty list of document field names participating in the primary key
  * @param fields ordered, non-empty list of top-level snapshot fields
+ * @param ttlField optional top-level field name carrying TTL epoch seconds (ADR-0105)
  */
 public record DocumentCollectionSpec(
     String collectionName,
     List<String> idFields,
-    List<DocumentFieldSpec> fields
+    List<DocumentFieldSpec> fields,
+    Optional<String> ttlField
 ) {
 
     static final Pattern VALID_COLLECTION_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_.-]*");
+
+    /**
+     * Convenience constructor for snapshot types without a declared TTL field.
+     *
+     * @param collectionName validated target collection name
+     * @param idFields ordered, non-empty list of document field names participating in the primary key
+     * @param fields ordered, non-empty list of top-level snapshot fields
+     */
+    public DocumentCollectionSpec(
+        String collectionName,
+        List<String> idFields,
+        List<DocumentFieldSpec> fields
+    ) {
+        this(collectionName, idFields, fields, Optional.empty());
+    }
 
     public DocumentCollectionSpec {
         Objects.requireNonNull(collectionName, "collectionName must not be null");
         Objects.requireNonNull(idFields, "idFields must not be null");
         Objects.requireNonNull(fields, "fields must not be null");
+        Objects.requireNonNull(ttlField, "ttlField must not be null");
         String trimmed = collectionName.trim();
         if (!VALID_COLLECTION_NAME.matcher(trimmed).matches() || trimmed.startsWith("system.")) {
             throw new IllegalArgumentException(
@@ -82,6 +101,21 @@ public record DocumentCollectionSpec(
                 throw new IllegalArgumentException(
                     "Document field '" + field.fieldName() + "' idField flag (" + field.idField()
                         + ") does not match idFields declaration in collection '" + trimmed + "'");
+            }
+        }
+        if (ttlField.isPresent()) {
+            String ttl = ttlField.get();
+            if (ttl.isBlank()) {
+                throw new IllegalArgumentException(
+                    "Document TTL field name must not be blank in collection '" + trimmed + "'");
+            }
+            if (!seenFields.contains(ttl)) {
+                throw new IllegalArgumentException(
+                    "Document TTL field '" + ttl + "' is not declared in collection '" + trimmed + "'");
+            }
+            if (seenIds.contains(ttl)) {
+                throw new IllegalArgumentException(
+                    "Document TTL field '" + ttl + "' must not also be an ID field in collection '" + trimmed + "'");
             }
         }
         collectionName = trimmed;
