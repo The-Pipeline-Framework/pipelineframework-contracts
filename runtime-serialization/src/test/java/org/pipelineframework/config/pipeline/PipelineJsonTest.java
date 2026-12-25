@@ -98,4 +98,72 @@ class PipelineJsonTest {
         assertEquals("[B", typedTree.path("payload").get(0).asString(""));
         assertTrue(typedTree.path("payload").get(1).isBinary());
     }
+
+    @Test
+    void roundTripsPipelineReadQueriesDescriptorAndOmitsBlankSummaryOrDescription() throws Exception {
+        var mapper = PipelineJson.mapper();
+        var hash = "1".repeat(64);
+        var withMetadata = new org.pipelineframework.orchestrator.release.PipelineReadQueryDescriptor(
+            "find-orders",
+            "/app/queries/find-orders",
+            java.util.List.of("GET", "POST"),
+            "Find orders",
+            "Queries orders by status",
+            java.util.Map.of(
+                "additionalProperties", false,
+                "properties", java.util.Map.of("status", java.util.Map.of("type", "string")),
+                "required", java.util.List.of("status"),
+                "type", "object"),
+            java.util.Map.of(
+                "items", java.util.Map.of(
+                    "additionalProperties", false,
+                    "properties", java.util.Map.of("id", java.util.Map.of("format", "uuid", "type", "string")),
+                    "required", java.util.List.of("id"),
+                    "type", "object"),
+                "type", "array"));
+        var withoutMetadata = new org.pipelineframework.orchestrator.release.PipelineReadQueryDescriptor(
+            "list-regions",
+            "/app/queries/list-regions",
+            java.util.List.of("GET"),
+            "",
+            "",
+            java.util.Map.of("additionalProperties", false, "properties", java.util.Map.of(), "type", "object"),
+            java.util.Map.of("items", java.util.Map.of("type", "string"), "type", "array"));
+        var descriptor = new org.pipelineframework.orchestrator.release.PipelineReadQueriesDescriptor(
+            1,
+            "sha256:" + hash,
+            hash,
+            java.util.List.of(withMetadata, withoutMetadata));
+
+        String json = mapper.writeValueAsString(descriptor);
+        var tree = mapper.readTree(json);
+        assertEquals("Find orders", tree.path("queries").get(0).path("summary").asString());
+        assertEquals("Queries orders by status", tree.path("queries").get(0).path("description").asString());
+        assertFalse(tree.path("queries").get(1).has("summary"));
+        assertFalse(tree.path("queries").get(1).has("description"));
+
+        var restored = mapper.readValue(
+            json, org.pipelineframework.orchestrator.release.PipelineReadQueriesDescriptor.class);
+        assertEquals(descriptor, restored);
+
+        var empty = org.pipelineframework.orchestrator.release.PipelineReadQueriesDescriptor.empty();
+        assertEquals(empty, mapper.readValue(
+            mapper.writeValueAsString(empty),
+            org.pipelineframework.orchestrator.release.PipelineReadQueriesDescriptor.class));
+
+        String unknownFieldJson = """
+            {
+              "schemaVersion": 1,
+              "descriptorVersion": "sha256:%s",
+              "descriptorHash": "%s",
+              "unexpected": true,
+              "queries": []
+            }
+            """.formatted(hash, hash);
+        org.junit.jupiter.api.Assertions.assertThrows(
+            tools.jackson.databind.exc.UnrecognizedPropertyException.class,
+            () -> mapper.readValue(
+                unknownFieldJson,
+                org.pipelineframework.orchestrator.release.PipelineReadQueriesDescriptor.class));
+    }
 }

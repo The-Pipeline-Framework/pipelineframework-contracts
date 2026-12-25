@@ -131,6 +131,43 @@ class HostedPackageAssociationTest {
             HostedReleaseContractTest.release(HostedReleaseContractTest.deployment("app", "lib/application.jar")), Map.of("app", zip), metadata));
     }
 
+    @Test void verifiesPackageWithBothPipelineContractAndReadQueriesWithoutChangingReleaseDescriptor() throws Exception {
+        String readQueriesJson = "{\"schemaVersion\":1,\"queries\":[]}";
+        Path metadata = metadata();
+        Files.writeString(metadata.resolve("read-queries.json"), readQueriesJson);
+
+        Path matchingZip = archiveWithReadQueries("with-read-queries.zip", "contract-A", readQueriesJson);
+        var release = HostedReleaseContractTest.release(HostedReleaseContractTest.deployment("app", "lib/application.jar"));
+        verifier.verify(release, Map.of("app", matchingZip), metadata);
+
+        Path missingReadQueriesZip = archive("missing-read-queries.zip", "contract-A", true);
+        var missingFailure = assertThrows(IllegalArgumentException.class,
+            () -> verifier.verify(release, Map.of("app", missingReadQueriesZip), metadata));
+        assertTrue(missingFailure.getMessage().contains("different Compiled Truth resource set"),
+            missingFailure.getMessage());
+
+        Path tamperedZip = archiveWithReadQueries("tampered-read-queries.zip", "contract-A", "{\"schemaVersion\":1,\"queries\":[{\"tampered\":true}]}");
+        var tamperedFailure = assertThrows(IllegalArgumentException.class,
+            () -> verifier.verify(release, Map.of("app", tamperedZip), metadata));
+        assertTrue(tamperedFailure.getMessage().contains(PipelineReadQueriesDescriptor.RESOURCE_PATH),
+            tamperedFailure.getMessage());
+    }
+
+    private Path archiveWithReadQueries(String name, String contract, String readQueriesJson) throws Exception {
+        var jarBytes = new ByteArrayOutputStream();
+        try (var jar = new ZipOutputStream(jarBytes)) {
+            add(jar, PipelineContractDescriptor.RESOURCE_PATH, contract.getBytes());
+            add(jar, PipelineReadQueriesDescriptor.RESOURCE_PATH, readQueriesJson.getBytes());
+            add(jar, "example/HttpEntry.class", new byte[]{1});
+            add(jar, "example/WorkEntry.class", new byte[]{2});
+        }
+        Path archive = directory.resolve(name);
+        try (var zip = new ZipOutputStream(Files.newOutputStream(archive))) {
+            add(zip, "lib/application.jar", jarBytes.toByteArray());
+        }
+        return archive;
+    }
+
     private Path metadata() throws Exception {
         Path metadata = Files.createDirectories(directory.resolve("META-INF/pipeline"));
         Files.writeString(metadata.resolve("pipeline-contract.json"), "contract-A");
