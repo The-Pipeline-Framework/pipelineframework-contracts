@@ -21,6 +21,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -167,4 +168,21 @@ public interface DocumentSink {
      * @throws IllegalArgumentException if {@code value} is not a supported wire scalar type
      */
     void putValue(String name, Object value);
+
+    /**
+     * Writes a TTL expiration timestamp in Unix epoch seconds for {@code name} (ADR-0105).
+     *
+     * <p>When {@code epochSeconds} is {@code null}, the attribute is omitted so stores with native
+     * TTL (such as Amazon DynamoDB) treat the item as non-expiring. Providers that configure a
+     * store-level TTL attribute name may also materialize {@code epochSeconds} under that attribute.</p>
+     *
+     * @param name non-null declared snapshot field name
+     * @param epochSeconds nullable Unix epoch seconds (omitted when {@code null})
+     */
+    default void putTtlEpochSeconds(String name, Long epochSeconds) {
+        Objects.requireNonNull(name, "name must not be null");
+        if (epochSeconds != null) {
+            putLong(name, epochSeconds);
+        }
+    }
 }
