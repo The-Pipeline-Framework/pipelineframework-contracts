@@ -14,6 +14,10 @@ env:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java-version: ['21', '25']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -21,13 +25,18 @@ jobs:
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with:
           distribution: temurin
-          java-version: '25'
+          java-version: ${{ matrix.java-version }}
           cache: maven
           cache-path: ${{ github.workspace }}/.m2/repository
       - name: Verify staged artifact publisher handoff gate
         run: node --test scripts/require-monorepo-artifact-publishers-stop.test.mjs
       - name: Verify the canonical contract artifact
-        run: ./mvnw -B clean verify -Dmaven.repo.local="$GITHUB_WORKSPACE/.m2/repository" --no-transfer-progress
+        run: |
+          extra_args=""
+          if [ "${{ matrix.java-version }}" = "21" ]; then
+            extra_args="-Dmaven.javadoc.skip=true"
+          fi
+          ./mvnw -B clean verify $extra_args -Dmaven.repo.local="$GITHUB_WORKSPACE/.m2/repository" --no-transfer-progress
       - name: Set up Node for exact-number conformance
         # Exact-number checks use JSON.parse's source-token support.
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -42,7 +51,7 @@ jobs:
           python3 -B -m unittest discover -s conformance/polyglot-policy-v1 -p 'test_*.py'
           python3 conformance/polyglot-policy-v1/run.py --skip-build
       - name: Publish contracts coverage report
-        if: always()
+        if: always() && matrix.java-version == '25'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: contracts-coverage
