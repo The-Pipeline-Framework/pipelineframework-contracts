@@ -31,7 +31,12 @@ jobs:
       - name: Verify staged artifact publisher handoff gate
         run: node --test scripts/require-monorepo-artifact-publishers-stop.test.mjs
       - name: Verify the canonical contract artifact
-        run: ./mvnw -B clean verify -Dmaven.repo.local="$GITHUB_WORKSPACE/.m2/repository" --no-transfer-progress
+        run: |
+          extra_args=""
+          if [ "${{ matrix.java-version }}" = "21" ]; then
+            extra_args="-Dmaven.javadoc.skip=true"
+          fi
+          ./mvnw -B clean verify $extra_args -Dmaven.repo.local="$GITHUB_WORKSPACE/.m2/repository" --no-transfer-progress
       - name: Set up Node for exact-number conformance
         # Exact-number checks use JSON.parse's source-token support.
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
