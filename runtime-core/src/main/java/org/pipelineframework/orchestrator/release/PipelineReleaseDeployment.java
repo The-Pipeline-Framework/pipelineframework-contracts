@@ -2,16 +2,81 @@ package org.pipelineframework.orchestrator.release;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Physical packaging facts in the immutable Release, never environment values or a semantic step graph.
  * The application execution canary is optional here; a delivery profile may require it.
  * Readers predating optional canaries reject a deployment without one.
  */
-public record PipelineReleaseDeployment(String profile, List<Entry> entries, List<Binding> bindings, Check check) {
+public record PipelineReleaseDeployment(
+    String profile,
+    List<Entry> entries,
+    List<Binding> bindings,
+    Check check,
+    String workerProtocol
+) {
+    /** Default Java durable REST worker profile. */
+    public static final String PROFILE_AWS_DURABLE_JAVA21_REST_WORKER_V1 = "aws-durable-java21-rest-worker-v1";
+    /** Class-free Node.js 22 polyglot foreign host profile. */
+    public static final String PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1 = "aws-durable-nodejs22-polyglot-host-v1";
+
+    /** Default Coordinator-to-worker protocol for Java REST worker Lambdas. */
+    public static final String WORKER_PROTOCOL_REST_V1 = "tpf-rest-worker-v1";
+    /** Direct Coordinator-to-foreign-host protocol for class-free polyglot Lambdas. */
+    public static final String WORKER_PROTOCOL_POLYGLOT_HOST_V1 = "tpf-polyglot-host-v1";
+
+    /** Supported Node.js 22 Lambda runtime identifier. */
+    public static final String RUNTIME_NODEJS22 = "nodejs22.x";
+
+    /** Trigger for standard Java durable REST worker entries. */
+    public static final String TRIGGER_AWS_DURABLE_REST_WORKER = "AWS_DURABLE_REST_WORKER";
+    /** Primary trigger for pure business-function polyglot host entries. */
+    public static final String TRIGGER_AWS_DURABLE_POLYGLOT_HOST = "AWS_DURABLE_POLYGLOT_HOST";
+    /** Optional sibling trigger for Tier-2 polyglot custom connector host entries. */
+    public static final String TRIGGER_AWS_DURABLE_POLYGLOT_CONNECTOR_HOST = "AWS_DURABLE_POLYGLOT_CONNECTOR_HOST";
+    /** Optional sibling trigger for polyglot hosted read-query entries. */
+    public static final String TRIGGER_AWS_DURABLE_POLYGLOT_READ_QUERY_HOST = "AWS_DURABLE_POLYGLOT_READ_QUERY_HOST";
+
+    public static final Set<String> ALLOWED_WORKER_PROTOCOLS = Set.of(
+        WORKER_PROTOCOL_REST_V1,
+        WORKER_PROTOCOL_POLYGLOT_HOST_V1);
+
+    public static final Set<String> ALLOWED_POLYGLOT_TRIGGERS = Set.of(
+        TRIGGER_AWS_DURABLE_POLYGLOT_HOST,
+        TRIGGER_AWS_DURABLE_POLYGLOT_CONNECTOR_HOST,
+        TRIGGER_AWS_DURABLE_POLYGLOT_READ_QUERY_HOST);
+
+    /** Preserves compatibility for producers/tests predating the optional {@code workerProtocol} discriminator. */
+    public PipelineReleaseDeployment(String profile, List<Entry> entries, List<Binding> bindings, Check check) {
+        this(profile, entries, bindings, check, null);
+    }
+
     /** Snapshots physical entries and logical resource requirements without binding environment values. */
     public PipelineReleaseDeployment {
         entries = entries == null ? List.of() : List.copyOf(entries);
         bindings = bindings == null ? List.of() : List.copyOf(bindings);
+        workerProtocol = (workerProtocol == null || workerProtocol.isEmpty()) ? null : workerProtocol;
+    }
+
+    /** Returns {@code true} when {@code profile} identifies the Node.js 22 class-free polyglot profile. */
+    public static boolean isPolyglotNodejs22Profile(String profile) {
+        return PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1.equals(profile);
+    }
+
+    /** Returns {@code true} when {@code protocol} is a recognized worker protocol discriminator. */
+    public static boolean isAllowedWorkerProtocol(String protocol) {
+        return protocol != null && ALLOWED_WORKER_PROTOCOLS.contains(protocol);
+    }
+
+    /**
+     * Resolves the effective worker protocol discriminator, defaulting to {@value #WORKER_PROTOCOL_REST_V1}
+     * for non-polyglot profiles and {@value #WORKER_PROTOCOL_POLYGLOT_HOST_V1} for polyglot profiles.
+     */
+    public String effectiveWorkerProtocol() {
+        if (workerProtocol != null && !workerProtocol.isBlank()) {
+            return workerProtocol;
+        }
+        return isPolyglotNodejs22Profile(profile) ? WORKER_PROTOCOL_POLYGLOT_HOST_V1 : WORKER_PROTOCOL_REST_V1;
     }
 
     /** packagePath is '.' for the artifact root or one exact nested JAR; no archive discovery heuristic. */

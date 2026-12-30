@@ -91,6 +91,8 @@ public final class PipelineJson {
             .disable(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY)
             .addMixIn(org.pipelineframework.orchestrator.release.PipelineReleaseDescriptor.class,
                 PipelineReleaseDescriptorMixin.class)
+            .addMixIn(org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.class,
+                PipelineReleaseDeploymentMixin.class)
             .addMixIn(ConnectorProviderId.class, ConnectorProviderIdMixin.class)
             .addMixIn(org.pipelineframework.orchestrator.release.PipelineContractDescriptor.class,
                 PipelineContractDescriptorMixin.class)
@@ -114,6 +116,11 @@ public final class PipelineJson {
         abstract org.pipelineframework.orchestrator.release.PipelineReleaseDeployment deployment();
     }
 
+    private abstract static class PipelineReleaseDeploymentMixin {
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        abstract String workerProtocol();
+    }
+
     private abstract static class PipelineReadQueryDescriptorMixin {
         @JsonInclude(JsonInclude.Include.NON_EMPTY)
         abstract String summary();
@@ -128,6 +135,9 @@ public final class PipelineJson {
 
         @JsonInclude(JsonInclude.Include.NON_EMPTY)
         abstract java.util.Map<String, Object> parallel();
+
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        abstract java.util.Map<String, Object> connector();
     }
 
     private abstract static class PipelineContractDescriptorMixin {

@@ -27,8 +27,26 @@ public record PipelineBundleStepDescriptor(
     Map<String, Object> deferredCompletion,
     Map<String, Object> paging,
     Map<String, Object> inlineExpression,
-    Map<String, Object> parallel
+    Map<String, Object> parallel,
+    Map<String, Object> connector
 ) {
+    public PipelineBundleStepDescriptor(
+        int index,
+        String authoredName,
+        String kind,
+        String cardinality,
+        String inputTypeId,
+        String outputTypeId,
+        String runtimeClass,
+        String clientClass,
+        Map<String, Object> deferredCompletion,
+        Map<String, Object> paging,
+        Map<String, Object> inlineExpression,
+        Map<String, Object> parallel
+    ) {
+        this(index, authoredName, kind, cardinality, inputTypeId, outputTypeId,
+            runtimeClass, clientClass, deferredCompletion, paging, inlineExpression, parallel, Map.of());
+    }
     public PipelineBundleStepDescriptor(
         int index,
         String authoredName,
@@ -65,6 +83,7 @@ public record PipelineBundleStepDescriptor(
         paging = paging == null ? Map.of() : deepSnapshotMap(paging);
         inlineExpression = inlineExpression == null ? Map.of() : deepSnapshotMap(inlineExpression);
         parallel = parallel == null ? Map.of() : deepSnapshotMap(parallel);
+        connector = connector == null ? Map.of() : deepSnapshotMap(connector);
     }
 
     private static Map<String, Object> deepSnapshotMap(Map<String, Object> source) {

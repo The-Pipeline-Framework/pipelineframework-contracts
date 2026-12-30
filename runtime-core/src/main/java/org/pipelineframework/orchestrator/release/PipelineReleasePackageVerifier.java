@@ -42,6 +42,7 @@ public final class PipelineReleasePackageVerifier {
             }
         }
         if (!expected.containsKey(PipelineContractDescriptor.RESOURCE_PATH)) throw new IllegalArgumentException("Compiled Truth Contract is missing");
+        boolean polyglotNode22 = PipelineReleaseDeployment.isPolyglotNodejs22Profile(release.deployment().profile());
         for (var entry : release.deployment().entries()) {
             var artifact = release.artifacts().stream().filter(a -> a.artifactId().equals(entry.artifactId())).findFirst().orElseThrow();
             var kind = PipelineReleaseArtifactKind.fromWireValue(artifact.kind());
@@ -54,6 +55,10 @@ public final class PipelineReleasePackageVerifier {
                 Map<String,byte[]> packagedTruth = readPackage(zip, entry.packagePath(), Optional.empty());
                 byte[] runtimeFacts = packagedTruth.remove(PipelineReleaseRuntimeCapabilities.RESOURCE_PATH);
                 compare(expected, packagedTruth);
+                if (polyglotNode22) {
+                    verifyNodejsHandlerEntry(zip, entry.entryClass());
+                    continue;
+                }
                 var stores = release.deployment().bindings().stream()
                     .filter(binding -> entry.bindingIds().contains(binding.bindingId()))
                     .map(PipelineReleaseDeployment.Binding::capability)
@@ -71,6 +76,27 @@ public final class PipelineReleasePackageVerifier {
                 }
             }
         }
+    }
+
+    /** Verifies that a Node.js Lambda handler {@code <module>.<export>} maps to a non-empty archive module. */
+    private static void verifyNodejsHandlerEntry(ZipFile zip, String handler) throws IOException {
+        int sep = handler.lastIndexOf('.');
+        if (sep <= 0 || sep == handler.length() - 1) {
+            throw new IllegalArgumentException("Invalid Node.js Lambda handler: " + handler);
+        }
+        String moduleBase = handler.substring(0, sep);
+        for (String ext : new String[] {".mjs", ".js", ".cjs"}) {
+            var candidate = zip.getEntry(moduleBase + ext);
+            if (candidate != null && !candidate.isDirectory()) {
+                try (var input = zip.getInputStream(candidate)) {
+                    if (readBounded(input, MAX_PACKAGE_BYTES).length > 0) {
+                        return;
+                    }
+                }
+            }
+        }
+        throw new IllegalArgumentException(
+            "Selected Node.js Lambda handler module is absent or empty for handler " + handler);
     }
 
     /** Resolves Lambda root facts only when no second nested copy competes with them. */

@@ -1,0 +1,218 @@
+package org.pipelineframework.orchestrator.release;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pipelineframework.orchestrator.PipelineBundleCapabilities;
+import org.pipelineframework.orchestrator.PipelineBundleStepDescriptor;
+
+class PolyglotNodejs22ReleaseContractTest {
+
+    private static final String SHA_A = "sha256:" + "a".repeat(64);
+    private final PipelineReleaseDescriptorValidator validator = new PipelineReleaseDescriptorValidator();
+
+    @Test
+    void acceptsPureConnectorAndReadQueryEntriesForClassFreeNodejs22Profile(@TempDir Path temp) throws IOException {
+        var artifact = new PipelineReleaseArtifactDescriptor(
+            "ts-worker",
+            "lambda-zip",
+            "file://" + temp.resolve("worker.zip").toAbsolutePath(),
+            SHA_A,
+            List.of("Validate Order"),
+            List.of("local", "rest"));
+        var deployment = new PipelineReleaseDeployment(
+            PipelineReleaseDeployment.PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1,
+            List.of(
+                new PipelineReleaseDeployment.Entry(
+                    "ts-worker",
+                    "ts-worker",
+                    PipelineReleaseDeployment.RUNTIME_NODEJS22,
+                    ".",
+                    "index.handler",
+                    PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_HOST,
+                    List.of(),
+                    "."),
+                new PipelineReleaseDeployment.Entry(
+                    "ts-worker-conn",
+                    "ts-worker",
+                    PipelineReleaseDeployment.RUNTIME_NODEJS22,
+                    ".",
+                    "connector.handler",
+                    PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_CONNECTOR_HOST,
+                    List.of(),
+                    "."),
+                new PipelineReleaseDeployment.Entry(
+                    "ts-worker-read",
+                    "ts-worker",
+                    PipelineReleaseDeployment.RUNTIME_NODEJS22,
+                    ".",
+                    "read.handler",
+                    PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_READ_QUERY_HOST,
+                    List.of(),
+                    ".")),
+            List.of(),
+            null,
+            PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1);
+        var release = new PipelineReleaseDescriptor(
+            PipelineReleaseDescriptor.DEPLOYMENT_SCHEMA_VERSION,
+            "order-ts",
+            "sha256:" + "1".repeat(64),
+            "1.0.0",
+            "ts-worker",
+            List.of(artifact),
+            deployment);
+
+        assertDoesNotThrow(() -> validator.validateHosted(release));
+        assertDoesNotThrow(() -> validator.validate(release, classFreeContract()));
+        assertEquals(PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1, deployment.effectiveWorkerProtocol());
+
+        // Verify package verification accepts .mjs handlers + read-queries.json metadata without Java .class files.
+        Path zipPath = temp.resolve("worker.zip");
+        Path truthDir = temp.resolve("truth");
+        Files.createDirectories(truthDir);
+        byte[] contractBytes = "{\"schemaVersion\":3}".getBytes(StandardCharsets.UTF_8);
+        byte[] readQueriesBytes = "{\"schemaVersion\":1,\"queries\":[]}".getBytes(StandardCharsets.UTF_8);
+        Files.write(truthDir.resolve("pipeline-contract.json"), contractBytes);
+        Files.write(truthDir.resolve("read-queries.json"), readQueriesBytes);
+        writeZip(zipPath, Map.of(
+            "index.mjs", "export async function handler() { return { statusCode: 200 }; }\n".getBytes(StandardCharsets.UTF_8),
+            "connector.mjs", "export async function handler() { return { statusCode: 200 }; }\n".getBytes(StandardCharsets.UTF_8),
+            "read.mjs", "export async function handler() { return { statusCode: 200 }; }\n".getBytes(StandardCharsets.UTF_8),
+            "META-INF/pipeline/pipeline-contract.json", contractBytes,
+            "META-INF/pipeline/read-queries.json", readQueriesBytes));
+
+        assertDoesNotThrow(() -> new PipelineReleasePackageVerifier().verify(release, Map.of("ts-worker", zipPath), truthDir));
+
+        // Missing handler module fails closed.
+        Path brokenZip = temp.resolve("broken.zip");
+        writeZip(brokenZip, Map.of(
+            "index.mjs", "export const handler = async () => ({});\n".getBytes(StandardCharsets.UTF_8),
+            "META-INF/pipeline/pipeline-contract.json", contractBytes,
+            "META-INF/pipeline/read-queries.json", readQueriesBytes));
+        assertThrows(IllegalArgumentException.class,
+            () -> new PipelineReleasePackageVerifier().verify(release, Map.of("ts-worker", brokenZip), truthDir));
+    }
+
+    @Test
+    void defaultsOmittedWorkerProtocolToRestForLegacyJavaDescriptors() {
+        var artifact = new PipelineReleaseArtifactDescriptor(
+            "java-worker", "lambda-zip", "maven:org.example:worker:zip:1.0.0", SHA_A,
+            List.of("Transform"), List.of("local"));
+        var deployment = new PipelineReleaseDeployment(
+            PipelineReleaseDeployment.PROFILE_AWS_DURABLE_JAVA21_REST_WORKER_V1,
+            List.of(new PipelineReleaseDeployment.Entry(
+                "java-worker", "java-worker", "app", ".",
+                "io.quarkus.amazon.lambda.http.LambdaHttpHandler",
+                PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_REST_WORKER,
+                List.of(), ".")),
+            List.of(),
+            null);
+        var release = new PipelineReleaseDescriptor(2, "sample", "contract", "1.0.0", "java-worker",
+            List.of(artifact), deployment);
+        var javaContract = new PipelineContractDescriptor(
+            1, "sample", "contract", "hash", "FUNCTION", "REST", "app", false, "monolith",
+            List.of(new PipelineBundleStepDescriptor(0, "Transform", "service", "ONE_TO_ONE",
+                "input", "output", "example.Transform", "", Map.of())),
+            new PipelineBundleCapabilities(true, List.of()));
+
+        assertNull(deployment.workerProtocol());
+        assertEquals(PipelineReleaseDeployment.WORKER_PROTOCOL_REST_V1, deployment.effectiveWorkerProtocol());
+        assertDoesNotThrow(() -> validator.validate(release, javaContract));
+    }
+
+    @Test
+    void rejectsInvalidPolyglotDescriptorsAndMismatchedProtocols() {
+        var artifact = new PipelineReleaseArtifactDescriptor(
+            "ts-worker", "lambda-zip", "file:///tmp/worker.zip", SHA_A,
+            List.of("Validate Order"), List.of("local", "rest"));
+        var primary = new PipelineReleaseDeployment.Entry(
+            "ts-worker", "ts-worker", "nodejs22.x", ".", "index.handler",
+            PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_HOST, List.of(), ".");
+
+        // Wrong workerProtocol on polyglot profile.
+        assertThrows(IllegalArgumentException.class, () -> validator.validateHosted(new PipelineReleaseDescriptor(
+            2, "order-ts", "sha256:" + "1".repeat(64), "1.0.0", "ts-worker", List.of(artifact),
+            new PipelineReleaseDeployment(
+                PipelineReleaseDeployment.PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1,
+                List.of(primary), List.of(), null,
+                PipelineReleaseDeployment.WORKER_PROTOCOL_REST_V1))));
+
+        // Polyglot workerProtocol on Java profile.
+        assertThrows(IllegalArgumentException.class, () -> validator.validateHosted(new PipelineReleaseDescriptor(
+            2, "order-ts", "sha256:" + "1".repeat(64), "1.0.0", "ts-worker", List.of(artifact),
+            new PipelineReleaseDeployment(
+                PipelineReleaseDeployment.PROFILE_AWS_DURABLE_JAVA21_REST_WORKER_V1,
+                List.of(new PipelineReleaseDeployment.Entry(
+                    "java-worker", "ts-worker", "app", ".", "example.Handler",
+                    PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_REST_WORKER, List.of(), ".")),
+                List.of(), null,
+                PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1))));
+
+        // Wrong runtimeId.
+        assertThrows(IllegalArgumentException.class, () -> validator.validateHosted(new PipelineReleaseDescriptor(
+            2, "order-ts", "sha256:" + "1".repeat(64), "1.0.0", "ts-worker", List.of(artifact),
+            new PipelineReleaseDeployment(
+                PipelineReleaseDeployment.PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1,
+                List.of(new PipelineReleaseDeployment.Entry(
+                    "ts-worker", "ts-worker", "java25", ".", "index.handler",
+                    PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_HOST, List.of(), ".")),
+                List.of(), null))));
+
+        // Invalid JS handler syntax.
+        assertThrows(IllegalArgumentException.class, () -> validator.validateHosted(new PipelineReleaseDescriptor(
+            2, "order-ts", "sha256:" + "1".repeat(64), "1.0.0", "ts-worker", List.of(artifact),
+            new PipelineReleaseDeployment(
+                PipelineReleaseDeployment.PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1,
+                List.of(new PipelineReleaseDeployment.Entry(
+                    "ts-worker", "ts-worker", "nodejs22.x", ".", "../escape",
+                    PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_HOST, List.of(), ".")),
+                List.of(), null))));
+
+        // Non-class-free Java contract rejected under polyglot profile.
+        var release = new PipelineReleaseDescriptor(
+            2, "order-ts", "sha256:" + "1".repeat(64), "1.0.0", "ts-worker", List.of(artifact),
+            new PipelineReleaseDeployment(
+                PipelineReleaseDeployment.PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1,
+                List.of(primary), List.of(), null));
+        var javaStepContract = new PipelineContractDescriptor(
+            3, "order-ts", "sha256:" + "1".repeat(64), "hash", "FUNCTION", "REST", null, false, "MONOLITH",
+            List.of(new PipelineBundleStepDescriptor(0, "Validate Order", "internal", "ONE_TO_ONE",
+                "OrderInput", "OrderOutput", "com.example.OrderStep", "", Map.of())),
+            new PipelineBundleCapabilities(true, List.of("rest")),
+            Map.of("OrderInput", Map.of("kind", "record")),
+            "fp", null, List.of(), List.of(), List.of(), Map.of(), null);
+        assertThrows(IllegalArgumentException.class, () -> validator.validate(release, javaStepContract));
+    }
+
+    private static PipelineContractDescriptor classFreeContract() {
+        return new PipelineContractDescriptor(
+            3, "order-ts", "sha256:" + "1".repeat(64), "hash", "FUNCTION", "REST", null, false, "MONOLITH",
+            List.of(new PipelineBundleStepDescriptor(0, "Validate Order", "internal", "ONE_TO_ONE",
+                "OrderInput", "OrderOutput", "", "", Map.of())),
+            new PipelineBundleCapabilities(true, List.of("rest")),
+            Map.of(
+                "OrderInput", Map.of("kind", "record", "definitionFingerprint", "fp-in"),
+                "OrderOutput", Map.of("kind", "record", "definitionFingerprint", "fp-out")),
+            "fp-cat", null, List.of(), List.of(), List.of(), Map.of(), null);
+    }
+
+    private static void writeZip(Path path, Map<String, byte[]> entries) throws IOException {
+        try (var out = new ZipOutputStream(Files.newOutputStream(path))) {
+            for (var entry : entries.entrySet()) {
+                out.putNextEntry(new ZipEntry(entry.getKey()));
+                out.write(entry.getValue());
+                out.closeEntry();
+            }
+        }
+    }
+}
