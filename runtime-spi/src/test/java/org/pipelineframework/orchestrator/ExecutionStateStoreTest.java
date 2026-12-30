@@ -135,6 +135,20 @@ class ExecutionStateStoreTest {
         assertTrue(error.getMessage().contains("does not support execution cancellation"));
     }
 
+    @Test
+    void defaultObserveInFlightExecutionsFailsClosed() {
+        ExecutionStateStore store = new TestExecutionStateStore();
+
+        UnsupportedOperationException error = assertThrows(UnsupportedOperationException.class, () ->
+            store.observeInFlightExecutions(Optional.of("tenant1"), Optional.of("orders"), System.currentTimeMillis())
+                .await().indefinitely());
+        assertTrue(error.getMessage().contains("does not support in-flight execution observation"));
+
+        assertEquals(new InFlightExecutionObservation(0, 0), InFlightExecutionObservation.empty());
+        assertThrows(IllegalArgumentException.class, () -> new InFlightExecutionObservation(-1, 0));
+        assertThrows(IllegalArgumentException.class, () -> new InFlightExecutionObservation(0, -1));
+    }
+
     private static class TestExecutionStateStore implements ExecutionStateStore {
         @Override
         public Uni<CreateExecutionResult> createOrGetExecution(ExecutionCreateCommand command) {

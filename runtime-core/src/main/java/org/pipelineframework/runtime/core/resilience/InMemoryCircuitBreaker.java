@@ -65,7 +65,8 @@ public final class InMemoryCircuitBreaker implements CircuitBreaker {
                         ? state.nextHalfOpenRejection
                         : now.plus(policy.halfOpenRetryDelay());
                     state.nextHalfOpenRejection = notBefore.plus(policy.halfOpenRetryDelay());
-                    return CompletableFuture.completedFuture(rejected(identity, policy, notBefore));
+                    return CompletableFuture.completedFuture(
+                        rejected(identity, policy, notBefore, CircuitOpenReason.HALF_OPEN_SATURATED));
                 }
                 state.halfOpenPermitsInFlight++;
                 decision = permitted(identity, state, policy, true);
@@ -87,7 +88,16 @@ public final class InMemoryCircuitBreaker implements CircuitBreaker {
     }
 
     private CircuitDecision rejected(CircuitIdentity identity, CircuitPolicy policy, Instant notBefore) {
-        return new CircuitDecision.Rejected(new CircuitOpen(identity, policy.requiredScope(), notBefore));
+        return rejected(identity, policy, notBefore, CircuitOpenReason.REACTIVE_OPEN);
+    }
+
+    private CircuitDecision rejected(
+        CircuitIdentity identity,
+        CircuitPolicy policy,
+        Instant notBefore,
+        CircuitOpenReason reason
+    ) {
+        return new CircuitDecision.Rejected(new CircuitOpen(identity, policy.requiredScope(), notBefore, reason));
     }
 
     private final class Permit implements CircuitPermit {

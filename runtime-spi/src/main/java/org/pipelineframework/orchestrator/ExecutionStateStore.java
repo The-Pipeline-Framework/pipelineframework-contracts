@@ -576,4 +576,46 @@ public interface ExecutionStateStore {
      * @return due executions
      */
     Uni<List<ExecutionRecord<Object, Object>>> findDueExecutions(long nowEpochMs, int limit);
+
+    /**
+     * Finds executions due for dispatch while skipping {@link ExecutionStatus#WAIT_RETRY} records
+     * parked on any of {@code excludedWaitRetryCircuitIdentities} before applying {@code limit}.
+     *
+     * <p>Prevents multi-tenant head-of-line starvation when one held scope accumulates more parked
+     * {@code WAIT_RETRY} executions than the sweep page size.</p>
+     *
+     * @param nowEpochMs current timestamp
+     * @param limit max records to return
+     * @param excludedWaitRetryCircuitIdentities actively held circuit identities to exclude
+     * @return due executions excluding parked records for the supplied held circuit identities
+     */
+    default Uni<List<ExecutionRecord<Object, Object>>> findDueExecutionsExcludingCircuits(
+        long nowEpochMs,
+        int limit,
+        java.util.Set<String> excludedWaitRetryCircuitIdentities
+    ) {
+        return findDueExecutions(nowEpochMs, limit);
+    }
+
+    /**
+     * Observes the authoritative count of executions currently leased as {@link ExecutionStatus#RUNNING}
+     * within the requested tenant and/or pipeline scope.
+     *
+     * <p>Used by proactive maintenance drain barriers to confirm pre-hold transitions have completed
+     * without relying on fixed sleeps. Providers partitioned by tenant should query within
+     * {@code tenantId} rather than scanning unrelated tenants.</p>
+     *
+     * @param tenantId optional tenant scope filter
+     * @param pipelineId optional pipeline scope filter
+     * @param nowEpochMs caller-supplied observation timestamp in epoch milliseconds
+     * @return authoritative in-flight lease observation
+     */
+    default Uni<InFlightExecutionObservation> observeInFlightExecutions(
+        Optional<String> tenantId,
+        Optional<String> pipelineId,
+        long nowEpochMs
+    ) {
+        return Uni.createFrom().failure(new UnsupportedOperationException(
+            "ExecutionStateStore provider '" + providerName() + "' does not support in-flight execution observation"));
+    }
 }
