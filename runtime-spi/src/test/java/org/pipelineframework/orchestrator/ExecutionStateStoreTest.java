@@ -135,6 +135,34 @@ class ExecutionStateStoreTest {
         assertTrue(error.getMessage().contains("does not support execution cancellation"));
     }
 
+    @Test
+    void defaultObserveInFlightExecutionsFailsClosed() {
+        ExecutionStateStore store = new TestExecutionStateStore();
+
+        UnsupportedOperationException error = assertThrows(UnsupportedOperationException.class, () ->
+            store.observeInFlightExecutions(Optional.of("tenant1"), Optional.of("orders"), System.currentTimeMillis())
+                .await().indefinitely());
+        assertTrue(error.getMessage().contains("does not support in-flight execution observation"));
+
+        assertEquals(new InFlightExecutionObservation(0, 0), InFlightExecutionObservation.empty());
+        assertThrows(IllegalArgumentException.class, () -> new InFlightExecutionObservation(-1, 0));
+        assertThrows(IllegalArgumentException.class, () -> new InFlightExecutionObservation(0, -1));
+    }
+
+    @Test
+    void defaultFindDueExecutionsExcludingCircuitsDelegatesWhenEmptyAndFailsClosedOtherwise() {
+        ExecutionStateStore store = new TestExecutionStateStore();
+        long now = System.currentTimeMillis();
+
+        assertEquals(1, store.findDueExecutionsExcludingCircuits(now, 10, java.util.Set.of()).await().indefinitely().size());
+        assertEquals(1, store.findDueExecutionsExcludingCircuits(now, 10, null).await().indefinitely().size());
+
+        UnsupportedOperationException error = assertThrows(UnsupportedOperationException.class, () ->
+            store.findDueExecutionsExcludingCircuits(now, 10, java.util.Set.of("orders-db"))
+                .await().indefinitely());
+        assertTrue(error.getMessage().contains("does not support excluding held circuit identities"));
+    }
+
     private static class TestExecutionStateStore implements ExecutionStateStore {
         @Override
         public Uni<CreateExecutionResult> createOrGetExecution(ExecutionCreateCommand command) {
