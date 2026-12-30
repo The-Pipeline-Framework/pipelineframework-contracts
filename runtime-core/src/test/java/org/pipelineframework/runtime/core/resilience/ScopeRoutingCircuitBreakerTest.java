@@ -42,13 +42,16 @@ class ScopeRoutingCircuitBreakerTest {
         assertTrue(router.checkMaintenanceHold(id).toCompletableFuture().join().isEmpty());
 
         // Verify the 3-arg observeAuthoritativeState preserves pre-call observedAt through decorators.
+        // Use a fresh identity so version ordering cannot mask timestamp loss: if the decorator fell
+        // back to the 2-arg overload, CLOSED would be cached fresh at clock.instant() and hide HELD.
+        CircuitIdentity freshId = new CircuitIdentity("orders-db-stale");
         Instant staleObservedAt = clock.instant().minusSeconds(10);
         store.placeMaintenanceHold(
-            id,
+            freshId,
             new SharedCircuitHoldRequest("hold-2", "ops", "cutover-2", Duration.ofSeconds(30)),
             clock.instant()).toCompletableFuture().join();
-        router.observeAuthoritativeState(id, SharedCircuitSnapshot.closed(), staleObservedAt);
-        CircuitDecision afterStaleObservation = router.checkMaintenanceHold(id).toCompletableFuture().join().orElseThrow();
+        router.observeAuthoritativeState(freshId, SharedCircuitSnapshot.closed(), staleObservedAt);
+        CircuitDecision afterStaleObservation = router.checkMaintenanceHold(freshId).toCompletableFuture().join().orElseThrow();
         assertEquals(
             CircuitOpenReason.MAINTENANCE_HOLD,
             assertInstanceOf(CircuitDecision.Rejected.class, afterStaleObservation).open().reason());
