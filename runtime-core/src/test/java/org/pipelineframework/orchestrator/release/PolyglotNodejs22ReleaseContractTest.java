@@ -101,6 +101,178 @@ class PolyglotNodejs22ReleaseContractTest {
             "META-INF/pipeline/read-queries.json", readQueriesBytes));
         assertThrows(IllegalArgumentException.class,
             () -> new PipelineReleasePackageVerifier().verify(release, Map.of("ts-worker", brokenZip), truthDir));
+
+        // Non-empty module missing exported handler symbol fails closed.
+        Path missingExportZip = temp.resolve("missing-export.zip");
+        writeZip(missingExportZip, Map.of(
+            "index.mjs", "export const other = async () => ({});\n".getBytes(StandardCharsets.UTF_8),
+            "connector.mjs", "export async function handler() { return { statusCode: 200 }; }\n".getBytes(StandardCharsets.UTF_8),
+            "read.mjs", "export async function handler() { return { statusCode: 200 }; }\n".getBytes(StandardCharsets.UTF_8),
+            "META-INF/pipeline/pipeline-contract.json", contractBytes,
+            "META-INF/pipeline/read-queries.json", readQueriesBytes));
+        assertThrows(IllegalArgumentException.class,
+            () -> new PipelineReleasePackageVerifier().verify(release, Map.of("ts-worker", missingExportZip), truthDir));
+
+        // read-queries.json presence without read-query entry fails closed.
+        var noReadRelease = new PipelineReleaseDescriptor(
+            2, "order-ts", "sha256:" + "1".repeat(64), "1.0.0", "ts-worker", List.of(artifact),
+            new PipelineReleaseDeployment(
+                PipelineReleaseDeployment.PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1,
+                List.of(deployment.entries().getFirst()), List.of(), null,
+                PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1));
+        assertThrows(IllegalArgumentException.class,
+            () -> new PipelineReleasePackageVerifier().verify(noReadRelease, Map.of("ts-worker", zipPath), truthDir));
+
+        // Store-recovery evidence parity enforced on polyglot entries too.
+        var storeRelease = new PipelineReleaseDescriptor(
+            2, "order-ts", "sha256:" + "1".repeat(64), "1.0.0", "ts-worker", List.of(artifact),
+            new PipelineReleaseDeployment(
+                PipelineReleaseDeployment.PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1,
+                List.of(new PipelineReleaseDeployment.Entry(
+                    "ts-worker", "ts-worker", PipelineReleaseDeployment.RUNTIME_NODEJS22,
+                    ".", "index.handler",
+                    PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_HOST,
+                    List.of("b-store"), ".")),
+                List.of(new PipelineReleaseDeployment.Binding("b-store", PipelineReleaseRuntimeCapabilities.COMMAND_EFFECT_DYNAMODB)),
+                null,
+                PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1));
+        Path noReadTruth = temp.resolve("truth-no-read");
+        Files.createDirectories(noReadTruth);
+        Files.write(noReadTruth.resolve("pipeline-contract.json"), contractBytes);
+        Path storeZip = temp.resolve("store.zip");
+        writeZip(storeZip, Map.of(
+            "index.mjs", "export async function handler() { return { statusCode: 200 }; }\n".getBytes(StandardCharsets.UTF_8),
+            "META-INF/pipeline/pipeline-contract.json", contractBytes));
+        assertThrows(IllegalArgumentException.class,
+            () -> new PipelineReleasePackageVerifier().verify(storeRelease, Map.of("ts-worker", storeZip), noReadTruth));
+    }
+
+    @Test
+    void rejectsPolyglotConnectorStepWithoutConnectorHostEntry() {
+        var artifact = new PipelineReleaseArtifactDescriptor(
+            "ts-worker", "lambda-zip", "file:///tmp/worker.zip", SHA_A,
+            List.of("Settle"), List.of("local", "rest"));
+        var primaryOnly = new PipelineReleaseDescriptor(
+            2, "order-ts", "sha256:" + "1".repeat(64), "1.0.0", "ts-worker", List.of(artifact),
+            new PipelineReleaseDeployment(
+                PipelineReleaseDeployment.PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1,
+                List.of(new PipelineReleaseDeployment.Entry(
+                    "ts-worker", "ts-worker", "nodejs22.x", ".", "index.handler",
+                    PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_HOST, List.of(), ".")),
+                List.of(), null,
+                PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1));
+        var connContract = new PipelineContractDescriptor(
+            3, "order-ts", "sha256:" + "1".repeat(64), "hash", "FUNCTION", "REST", null, false, "MONOLITH",
+            List.of(new PipelineBundleStepDescriptor(0, "Settle", "command", "ONE_TO_ONE",
+                "OrderInput", "OrderOutput", "", "", Map.of(), Map.of(), Map.of(), Map.of(),
+                Map.of("bindingName", "ledger", "operation", "settle", "provider", "polyglot.connector"))),
+            new PipelineBundleCapabilities(true, List.of("rest")),
+            Map.of(
+                "OrderInput", Map.of("kind", "record", "definitionFingerprint", "fp-in"),
+                "OrderOutput", Map.of("kind", "record", "definitionFingerprint", "fp-out")),
+            "fp-cat", null, List.of(), List.of(), List.of(), Map.of(), null);
+        assertThrows(IllegalArgumentException.class, () -> validator.validate(primaryOnly, connContract));
+
+        // Nested parallel arm with polyglot.connector also requires connector entry.
+        var parallelConnContract = new PipelineContractDescriptor(
+            3, "order-ts", "sha256:" + "1".repeat(64), "hash", "FUNCTION", "REST", null, false, "MONOLITH",
+            List.of(new PipelineBundleStepDescriptor(0, "FanOut", "parallel", "ONE_TO_ONE",
+                "OrderInput", "OrderOutput", "", "", Map.of(), Map.of(), Map.of(),
+                Map.of("arms", List.of(Map.of("steps", List.of(
+                    Map.of("provider", "polyglot.connector", "operation", "lookup"))))))),
+            new PipelineBundleCapabilities(true, List.of("rest")),
+            Map.of(
+                "OrderInput", Map.of("kind", "record", "definitionFingerprint", "fp-in"),
+                "OrderOutput", Map.of("kind", "record", "definitionFingerprint", "fp-out")),
+            "fp-cat", null, List.of(), List.of(), List.of(), Map.of(), null);
+        assertThrows(IllegalArgumentException.class, () -> validator.validate(primaryOnly, parallelConnContract));
+
+        // Non-blank clientClass rejected on class-free polyglot contract.
+        var clientClassContract = new PipelineContractDescriptor(
+            3, "order-ts", "sha256:" + "1".repeat(64), "hash", "FUNCTION", "REST", null, false, "MONOLITH",
+            List.of(new PipelineBundleStepDescriptor(0, "Settle", "internal", "ONE_TO_ONE",
+                "OrderInput", "OrderOutput", "", "com.example.Client", Map.of())),
+            new PipelineBundleCapabilities(true, List.of("rest")),
+            Map.of(
+                "OrderInput", Map.of("kind", "record", "definitionFingerprint", "fp-in"),
+                "OrderOutput", Map.of("kind", "record", "definitionFingerprint", "fp-out")),
+            "fp-cat", null, List.of(), List.of(), List.of(), Map.of(), null);
+        assertThrows(IllegalArgumentException.class, () -> validator.validate(primaryOnly, clientClassContract));
+
+        // Non-empty bindingIds rejected on pure *-fn entry.
+        var bindingOnPure = new PipelineReleaseDescriptor(
+            2, "order-ts", "sha256:" + "1".repeat(64), "1.0.0", "ts-worker", List.of(artifact),
+            new PipelineReleaseDeployment(
+                PipelineReleaseDeployment.PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1,
+                List.of(new PipelineReleaseDeployment.Entry(
+                    "ts-worker", "ts-worker", "nodejs22.x", ".", "index.handler",
+                    PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_HOST, List.of("b1"), ".")),
+                List.of(new PipelineReleaseDeployment.Binding("b1", "custom.binding")), null,
+                PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1));
+        assertThrows(IllegalArgumentException.class, () -> validator.validate(bindingOnPure, classFreeContract()));
+    }
+
+    @Test
+    void rejectsCommentedOutExportZeroByteMjsAndInvalidReadQueriesJson(@TempDir Path temp) throws IOException {
+        var artifact = new PipelineReleaseArtifactDescriptor(
+            "ts-worker", "lambda-zip", "file://" + temp.resolve("w.zip").toAbsolutePath(), SHA_A,
+            List.of("Validate Order"), List.of("local", "rest"));
+        var release = new PipelineReleaseDescriptor(
+            2, "order-ts", "sha256:" + "1".repeat(64), "1.0.0", "ts-worker", List.of(artifact),
+            new PipelineReleaseDeployment(
+                PipelineReleaseDeployment.PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1,
+                List.of(new PipelineReleaseDeployment.Entry(
+                    "ts-worker", "ts-worker", "nodejs22.x", ".", "index.handler",
+                    PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_HOST, List.of(), ".")),
+                List.of(), null,
+                PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1));
+        Path truthDir = temp.resolve("truth");
+        Files.createDirectories(truthDir);
+        byte[] contractBytes = "{\"schemaVersion\":3}".getBytes(StandardCharsets.UTF_8);
+        Files.write(truthDir.resolve("pipeline-contract.json"), contractBytes);
+
+        // Commented-out export must fail closed.
+        Path commentedZip = temp.resolve("commented.zip");
+        writeZip(commentedZip, Map.of(
+            "index.mjs", "// export async function handler() {}\n/* export const handler = () => {}; */\n".getBytes(StandardCharsets.UTF_8),
+            "META-INF/pipeline/pipeline-contract.json", contractBytes));
+        assertThrows(IllegalArgumentException.class,
+            () -> new PipelineReleasePackageVerifier().verify(release, Map.of("ts-worker", commentedZip), truthDir));
+
+        // 0-byte index.mjs must fail closed (never fall through to index.js).
+        Path zeroZip = temp.resolve("zero.zip");
+        writeZip(zeroZip, Map.of(
+            "index.mjs", new byte[0],
+            "index.js", "export async function handler() {}\n".getBytes(StandardCharsets.UTF_8),
+            "META-INF/pipeline/pipeline-contract.json", contractBytes));
+        assertThrows(IllegalArgumentException.class,
+            () -> new PipelineReleasePackageVerifier().verify(release, Map.of("ts-worker", zeroZip), truthDir));
+
+        // Malformed read-queries.json containing substrings "schemaVersion" and "queries" must fail JSON parse.
+        var readRelease = new PipelineReleaseDescriptor(
+            2, "order-ts", "sha256:" + "1".repeat(64), "1.0.0", "ts-worker", List.of(artifact),
+            new PipelineReleaseDeployment(
+                PipelineReleaseDeployment.PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1,
+                List.of(
+                    release.deployment().entries().getFirst(),
+                    new PipelineReleaseDeployment.Entry(
+                        "ts-worker-read", "ts-worker", "nodejs22.x", ".", "read.handler",
+                        PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_READ_QUERY_HOST, List.of(), ".")),
+                List.of(), null,
+                PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1));
+        Path badRqTruth = temp.resolve("bad-rq-truth");
+        Files.createDirectories(badRqTruth);
+        byte[] badRq = "not-json \"schemaVersion\" \"queries\"".getBytes(StandardCharsets.UTF_8);
+        Files.write(badRqTruth.resolve("pipeline-contract.json"), contractBytes);
+        Files.write(badRqTruth.resolve("read-queries.json"), badRq);
+        Path badRqZip = temp.resolve("bad-rq.zip");
+        writeZip(badRqZip, Map.of(
+            "index.mjs", "export async function handler() {}\n".getBytes(StandardCharsets.UTF_8),
+            "read.mjs", "export async function handler() {}\n".getBytes(StandardCharsets.UTF_8),
+            "META-INF/pipeline/pipeline-contract.json", contractBytes,
+            "META-INF/pipeline/read-queries.json", badRq));
+        assertThrows(IllegalArgumentException.class,
+            () -> new PipelineReleasePackageVerifier().verify(readRelease, Map.of("ts-worker", badRqZip), badRqTruth));
     }
 
     @Test

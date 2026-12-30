@@ -43,6 +43,22 @@ public final class PipelineReleasePackageVerifier {
         }
         if (!expected.containsKey(PipelineContractDescriptor.RESOURCE_PATH)) throw new IllegalArgumentException("Compiled Truth Contract is missing");
         boolean polyglotNode22 = PipelineReleaseDeployment.isPolyglotNodejs22Profile(release.deployment().profile());
+        if (polyglotNode22) {
+            boolean hasReadQueriesResource = expected.containsKey(PipelineReadQueriesDescriptor.RESOURCE_PATH);
+            boolean hasReadQueryEntry = release.deployment().entries().stream().anyMatch(entry ->
+                PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_READ_QUERY_HOST.equals(entry.trigger()));
+            if (hasReadQueriesResource != hasReadQueryEntry) {
+                throw new IllegalArgumentException(
+                    "Polyglot Node.js 22 read-queries.json presence (" + hasReadQueriesResource
+                        + ") must match " + PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_READ_QUERY_HOST
+                        + " entry presence (" + hasReadQueryEntry + ")");
+            }
+            if (hasReadQueriesResource) {
+                String rqText = new String(expected.get(PipelineReadQueriesDescriptor.RESOURCE_PATH),
+                    java.nio.charset.StandardCharsets.UTF_8);
+                validateReadQueriesJson(rqText);
+            }
+        }
         for (var entry : release.deployment().entries()) {
             var artifact = release.artifacts().stream().filter(a -> a.artifactId().equals(entry.artifactId())).findFirst().orElseThrow();
             var kind = PipelineReleaseArtifactKind.fromWireValue(artifact.kind());
@@ -55,10 +71,6 @@ public final class PipelineReleasePackageVerifier {
                 Map<String,byte[]> packagedTruth = readPackage(zip, entry.packagePath(), Optional.empty());
                 byte[] runtimeFacts = packagedTruth.remove(PipelineReleaseRuntimeCapabilities.RESOURCE_PATH);
                 compare(expected, packagedTruth);
-                if (polyglotNode22) {
-                    verifyNodejsHandlerEntry(zip, entry.entryClass());
-                    continue;
-                }
                 var stores = release.deployment().bindings().stream()
                     .filter(binding -> entry.bindingIds().contains(binding.bindingId()))
                     .map(PipelineReleaseDeployment.Binding::capability)
@@ -70,6 +82,10 @@ public final class PipelineReleasePackageVerifier {
                     var capabilities = PipelineReleaseRuntimeCapabilities.parse(runtimeFacts);
                     stores.forEach(capabilities::requireRecoverable);
                 }
+                if (polyglotNode22) {
+                    verifyNodejsHandlerEntry(zip, entry.entryClass());
+                    continue;
+                }
                 readPackage(zip, entry.entryPackagePath(), Optional.of(entry.entryClass()));
                 if (kind == PipelineReleaseArtifactKind.LAMBDA_ZIP) {
                     rejectShadowedEntry(zip, entry.entryPackagePath(), entry.entryClass());
@@ -78,25 +94,247 @@ public final class PipelineReleasePackageVerifier {
         }
     }
 
-    /** Verifies that a Node.js Lambda handler {@code <module>.<export>} maps to a non-empty archive module. */
+    /** Verifies that a Node.js Lambda handler {@code <module>.<export>} maps to a non-empty archive module exporting that symbol. */
     private static void verifyNodejsHandlerEntry(ZipFile zip, String handler) throws IOException {
         int sep = handler.lastIndexOf('.');
         if (sep <= 0 || sep == handler.length() - 1) {
             throw new IllegalArgumentException("Invalid Node.js Lambda handler: " + handler);
         }
         String moduleBase = handler.substring(0, sep);
+        String exportName = handler.substring(sep + 1);
         for (String ext : new String[] {".mjs", ".js", ".cjs"}) {
             var candidate = zip.getEntry(moduleBase + ext);
             if (candidate != null && !candidate.isDirectory()) {
                 try (var input = zip.getInputStream(candidate)) {
-                    if (readBounded(input, MAX_PACKAGE_BYTES).length > 0) {
-                        return;
+                    byte[] bytes = readBounded(input, MAX_PACKAGE_BYTES);
+                    if (bytes.length == 0) {
+                        throw new IllegalArgumentException(
+                            "Selected Node.js Lambda handler module is empty: " + candidate.getName());
                     }
+                    String source = stripJsComments(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+                    if (!exportsHandlerSymbol(source, exportName)) {
+                        throw new IllegalArgumentException(
+                            "Node.js Lambda handler module '" + candidate.getName()
+                                + "' does not export symbol '" + exportName + "'");
+                    }
+                    return;
                 }
             }
         }
         throw new IllegalArgumentException(
             "Selected Node.js Lambda handler module is absent or empty for handler " + handler);
+    }
+
+    private static String stripJsComments(String source) {
+        StringBuilder out = new StringBuilder(source.length());
+        int len = source.length();
+        int i = 0;
+        while (i < len) {
+            char c = source.charAt(i);
+            if (c == '"' || c == '\'' || c == '`') {
+                char quote = c;
+                out.append(c);
+                i++;
+                while (i < len) {
+                    char sc = source.charAt(i);
+                    out.append(sc);
+                    if (sc == '\\' && i + 1 < len) {
+                        out.append(source.charAt(i + 1));
+                        i += 2;
+                        continue;
+                    }
+                    i++;
+                    if (sc == quote) break;
+                }
+            } else if (c == '/' && i + 1 < len && source.charAt(i + 1) == '/') {
+                i += 2;
+                while (i < len && source.charAt(i) != '\n') i++;
+            } else if (c == '/' && i + 1 < len && source.charAt(i + 1) == '*') {
+                i += 2;
+                while (i + 1 < len && !(source.charAt(i) == '*' && source.charAt(i + 1) == '/')) i++;
+                i = Math.min(len, i + 2);
+                out.append(' ');
+            } else {
+                out.append(c);
+                i++;
+            }
+        }
+        return out.toString();
+    }
+
+    private static void validateReadQueriesJson(String raw) {
+        Object parsed = new StrictJsonReader(raw).parseRoot();
+        if (!(parsed instanceof Map<?, ?> obj)) {
+            throw new IllegalArgumentException(
+                "Packaged " + PipelineReadQueriesDescriptor.RESOURCE_PATH + " must be a JSON object");
+        }
+        Object schemaVersion = obj.get("schemaVersion");
+        if (!(schemaVersion instanceof Number n) || n.intValue() != PipelineReadQueriesDescriptor.CURRENT_SCHEMA_VERSION) {
+            throw new IllegalArgumentException(
+                "Packaged " + PipelineReadQueriesDescriptor.RESOURCE_PATH + " must declare schemaVersion="
+                    + PipelineReadQueriesDescriptor.CURRENT_SCHEMA_VERSION);
+        }
+        Object queries = obj.get("queries");
+        if (!(queries instanceof java.util.List<?> list)) {
+            throw new IllegalArgumentException(
+                "Packaged " + PipelineReadQueriesDescriptor.RESOURCE_PATH + " must declare a 'queries' JSON array");
+        }
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> q)
+                || !(q.get("queryId") instanceof String qid) || qid.isBlank()
+                || !(q.get("methods") instanceof java.util.List<?> methods) || methods.isEmpty()) {
+                throw new IllegalArgumentException(
+                    "Packaged " + PipelineReadQueriesDescriptor.RESOURCE_PATH + " contains an invalid query entry");
+            }
+        }
+    }
+
+    /** Zero-dependency strict RFC-8259 JSON parser for runtime-core descriptor validation. */
+    private static final class StrictJsonReader {
+        private final String s;
+        private int pos;
+        private int depth;
+
+        private StrictJsonReader(String s) { this.s = s; }
+
+        Object parseRoot() {
+            skipWs();
+            Object v = parseValue();
+            skipWs();
+            if (pos != s.length()) {
+                throw new IllegalArgumentException("Trailing content in read-queries.json");
+            }
+            return v;
+        }
+
+        private Object parseValue() {
+            if (++depth > 32) throw new IllegalArgumentException("read-queries.json nesting exceeds limit");
+            try {
+                skipWs();
+                if (pos >= s.length()) throw new IllegalArgumentException("Unexpected EOF in read-queries.json");
+                return switch (s.charAt(pos)) {
+                    case '{' -> parseObject();
+                    case '[' -> parseArray();
+                    case '"' -> parseString();
+                    case 't' -> expectLiteral("true", Boolean.TRUE);
+                    case 'f' -> expectLiteral("false", Boolean.FALSE);
+                    case 'n' -> expectLiteral("null", null);
+                    default -> parseNumber();
+                };
+            } finally {
+                depth--;
+            }
+        }
+
+        private Map<String, Object> parseObject() {
+            pos++;
+            Map<String, Object> map = new HashMap<>();
+            skipWs();
+            if (pos < s.length() && s.charAt(pos) == '}') { pos++; return map; }
+            while (true) {
+                skipWs();
+                String key = parseString();
+                if (map.containsKey(key)) throw new IllegalArgumentException("Duplicate JSON key '" + key + "'");
+                skipWs();
+                expect(':');
+                map.put(key, parseValue());
+                skipWs();
+                if (pos < s.length() && s.charAt(pos) == ',') { pos++; continue; }
+                expect('}');
+                return map;
+            }
+        }
+
+        private java.util.List<Object> parseArray() {
+            pos++;
+            java.util.List<Object> list = new java.util.ArrayList<>();
+            skipWs();
+            if (pos < s.length() && s.charAt(pos) == ']') { pos++; return list; }
+            while (true) {
+                list.add(parseValue());
+                skipWs();
+                if (pos < s.length() && s.charAt(pos) == ',') { pos++; continue; }
+                expect(']');
+                return list;
+            }
+        }
+
+        private String parseString() {
+            expect('"');
+            StringBuilder sb = new StringBuilder();
+            while (pos < s.length()) {
+                char c = s.charAt(pos++);
+                if (c == '"') return sb.toString();
+                if (c == '\\') {
+                    if (pos >= s.length()) throw new IllegalArgumentException("Unterminated escape");
+                    char e = s.charAt(pos++);
+                    switch (e) {
+                        case '"', '\\', '/' -> sb.append(e);
+                        case 'b' -> sb.append('\b');
+                        case 'f' -> sb.append('\f');
+                        case 'n' -> sb.append('\n');
+                        case 'r' -> sb.append('\r');
+                        case 't' -> sb.append('\t');
+                        case 'u' -> {
+                            if (pos + 4 > s.length()) throw new IllegalArgumentException("Bad unicode escape");
+                            sb.append((char) Integer.parseInt(s.substring(pos, pos + 4), 16));
+                            pos += 4;
+                        }
+                        default -> throw new IllegalArgumentException("Invalid escape \\" + e);
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            throw new IllegalArgumentException("Unterminated string in read-queries.json");
+        }
+
+        private Number parseNumber() {
+            int start = pos;
+            if (pos < s.length() && s.charAt(pos) == '-') pos++;
+            while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+            boolean frac = false;
+            if (pos < s.length() && s.charAt(pos) == '.') { frac = true; pos++; while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++; }
+            if (pos < s.length() && (s.charAt(pos) == 'e' || s.charAt(pos) == 'E')) {
+                frac = true; pos++;
+                if (pos < s.length() && (s.charAt(pos) == '+' || s.charAt(pos) == '-')) pos++;
+                while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+            }
+            if (pos == start) throw new IllegalArgumentException("Unexpected token in read-queries.json");
+            String token = s.substring(start, pos);
+            return frac ? Double.parseDouble(token) : Long.parseLong(token);
+        }
+
+        private Object expectLiteral(String lit, Object val) {
+            if (!s.startsWith(lit, pos)) throw new IllegalArgumentException("Expected " + lit + " in read-queries.json");
+            pos += lit.length();
+            return val;
+        }
+
+        private void expect(char c) {
+            if (pos >= s.length() || s.charAt(pos) != c) {
+                throw new IllegalArgumentException("Expected '" + c + "' in read-queries.json");
+            }
+            pos++;
+        }
+
+        private void skipWs() {
+            while (pos < s.length()) {
+                char c = s.charAt(pos);
+                if (c == ' ' || c == '\n' || c == '\r' || c == '\t') pos++;
+                else break;
+            }
+        }
+    }
+
+    private static boolean exportsHandlerSymbol(String source, String exportName) {
+        String quoted = java.util.regex.Pattern.quote(exportName);
+        java.util.regex.Pattern pattern = java.util.regex.Pattern.compile(
+            "(?:export\\s+(?:async\\s+)?(?:function|const|let|var)\\s+" + quoted + "\\b)"
+                + "|(?:export\\s*\\{[^}]*(?:\\bas\\s+" + quoted + "\\b|\\b" + quoted + "\\s*(?:,|\\})))"
+                + "|(?:exports\\." + quoted + "\\s*=)"
+                + "|(?:module\\.exports\\s*=\\s*\\{[^}]*\\b" + quoted + "\\b)");
+        return pattern.matcher(source).find();
     }
 
     /** Resolves Lambda root facts only when no second nested copy competes with them. */

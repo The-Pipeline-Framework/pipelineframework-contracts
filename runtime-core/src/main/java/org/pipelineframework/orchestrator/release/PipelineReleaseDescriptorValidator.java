@@ -211,6 +211,33 @@ public final class PipelineReleaseDescriptorValidator {
         validatePayload(check.expectedResult());
     }
 
+    private static boolean usesPolyglotConnector(PipelineBundleStepDescriptor step) {
+        if (step.connector() != null && "polyglot.connector".equals(step.connector().get("provider"))) {
+            return true;
+        }
+        return containsPolyglotConnectorInMap(step.parallel());
+    }
+
+    private static boolean containsPolyglotConnectorInMap(Object node) {
+        if (node instanceof Map<?, ?> map) {
+            if ("polyglot.connector".equals(map.get("provider"))) {
+                return true;
+            }
+            for (Object value : map.values()) {
+                if (containsPolyglotConnectorInMap(value)) {
+                    return true;
+                }
+            }
+        } else if (node instanceof Iterable<?> iterable) {
+            for (Object item : iterable) {
+                if (containsPolyglotConnectorInMap(item)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /** Accepts the archive root or an exact safe nested JAR path, including lib/application.jar. */
     private static void validatePackagePath(String value) {
         String path = requireText(value, "packagePath");
@@ -262,6 +289,11 @@ public final class PipelineReleaseDescriptorValidator {
                             "Polyglot Node.js 22 contract step '" + step.authoredName()
                                 + "' must be class-free (runtimeClass absent)");
                     }
+                    if (step.clientClass() != null && !step.clientClass().isBlank()) {
+                        throw new IllegalArgumentException(
+                            "Polyglot Node.js 22 contract step '" + step.authoredName()
+                                + "' must be class-free (clientClass absent)");
+                    }
                     if (step.inputTypeId() == null || step.inputTypeId().isBlank()
                         || step.outputTypeId() == null || step.outputTypeId().isBlank()) {
                         throw new IllegalArgumentException(
@@ -270,10 +302,27 @@ public final class PipelineReleaseDescriptorValidator {
                     }
                 }
                 for (var entry : descriptor.deployment().entries()) {
+                    if (!entry.bindingIds().isEmpty()
+                        && PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_HOST.equals(entry.trigger())) {
+                        throw new IllegalArgumentException(
+                            "Pure polyglot function host entry '" + entry.entryId()
+                                + "' must not carry bindingIds (move bindings to connector or read-query entry)");
+                    }
                     if (!PipelineReleaseDeployment.RUNTIME_NODEJS22.equals(entry.runtimeId())) {
                         throw new IllegalArgumentException(
                             "Polyglot Node.js 22 entry runtimeId must be '"
                                 + PipelineReleaseDeployment.RUNTIME_NODEJS22 + "'");
+                    }
+                }
+                boolean hasPolyglotConnectorStep = contract.steps().stream()
+                    .anyMatch(PipelineReleaseDescriptorValidator::usesPolyglotConnector);
+                if (hasPolyglotConnectorStep) {
+                    boolean hasConnectorEntry = descriptor.deployment().entries().stream().anyMatch(entry ->
+                        PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_CONNECTOR_HOST.equals(entry.trigger()));
+                    if (!hasConnectorEntry) {
+                        throw new IllegalArgumentException(
+                            "Polyglot Node.js 22 contract uses polyglot.connector step(s) but deployment has no "
+                                + PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_CONNECTOR_HOST + " entry");
                     }
                 }
             } else {
