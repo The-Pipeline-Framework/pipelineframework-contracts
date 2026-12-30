@@ -18,23 +18,24 @@ public interface SharedCircuitMaintenanceSupport {
     CompletionStage<Optional<CircuitDecision>> checkMaintenanceHold(CircuitIdentity identity);
 
     /**
-     * Propagates a freshly persisted authoritative shared-circuit snapshot into local caches so
-     * subsequent admissions observe it immediately and older in-flight reads cannot roll it back.
-     */
-    void observeAuthoritativeState(CircuitIdentity identity, SharedCircuitSnapshot snapshot);
-
-    /**
      * Propagates an authoritative shared-circuit snapshot stamped with the pre-call observation
      * timestamp so delayed replies cannot appear fresh past {@code observedAt + maxStateStaleness}
      * or breach cross-replica drain propagation fences.
      */
-    default void observeAuthoritativeState(
+    void observeAuthoritativeState(
         CircuitIdentity identity,
         SharedCircuitSnapshot snapshot,
         Instant observedAt
-    ) {
-        Objects.requireNonNull(observedAt, "observedAt must not be null");
-        observeAuthoritativeState(identity, snapshot);
+    );
+
+    /**
+     * Propagates a freshly persisted authoritative shared-circuit snapshot using the current wall
+     * clock as observation timestamp. Callers propagating asynchronous store responses should prefer
+     * {@link #observeAuthoritativeState(CircuitIdentity, SharedCircuitSnapshot, Instant)} with the
+     * pre-call timestamp.
+     */
+    default void observeAuthoritativeState(CircuitIdentity identity, SharedCircuitSnapshot snapshot) {
+        observeAuthoritativeState(identity, snapshot, Instant.now());
     }
 
     /**

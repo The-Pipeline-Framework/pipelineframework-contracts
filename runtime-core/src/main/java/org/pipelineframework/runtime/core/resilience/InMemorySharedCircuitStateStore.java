@@ -6,6 +6,8 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -22,8 +24,6 @@ import java.util.concurrent.ConcurrentMap;
  * hold semantics of the durable DynamoDB store.
  */
 public final class InMemorySharedCircuitStateStore implements SharedCircuitStateStore {
-    private static final int BUCKET_COUNT = 60;
-
     private final Clock clock;
     private final ConcurrentMap<CircuitIdentity, CircuitEntry> circuits = new ConcurrentHashMap<>();
 
@@ -99,14 +99,13 @@ public final class InMemorySharedCircuitStateStore implements SharedCircuitState
                         "Circuit '" + identity.value() + "' is already under maintenance hold '" + active.holdId() + "'"));
                 }
                 Instant renewedExpiry = expiresAt.isAfter(active.expiresAt()) ? expiresAt : active.expiresAt();
-                if (request.maxCumulativeDuration().isPresent()) {
-                    Instant ceiling = active.heldAt().plus(request.maxCumulativeDuration().orElseThrow())
-                        .truncatedTo(ChronoUnit.MILLIS);
-                    if (renewedExpiry.isAfter(ceiling)) {
-                        return CompletableFuture.failedFuture(new IllegalArgumentException(
-                            "Maintenance hold renewal for '" + identity.value()
-                                + "' exceeds maximum cumulative hold duration"));
-                    }
+                Optional<Instant> requestedCeiling = request.maxCumulativeDuration()
+                    .map(limit -> active.heldAt().plus(limit).truncatedTo(ChronoUnit.MILLIS));
+                Optional<Instant> effectiveCeiling = tighterCeiling(entry.holdMaxExpiresAt, requestedCeiling);
+                if (effectiveCeiling.isPresent() && renewedExpiry.isAfter(effectiveCeiling.orElseThrow())) {
+                    return CompletableFuture.failedFuture(new IllegalArgumentException(
+                        "Maintenance hold renewal for '" + identity.value()
+                            + "' exceeds maximum cumulative hold duration"));
                 }
                 SharedCircuitHold renewed = new SharedCircuitHold(
                     active.holdId(),
@@ -114,6 +113,7 @@ public final class InMemorySharedCircuitStateStore implements SharedCircuitState
                     request.reason(),
                     active.heldAt(),
                     renewedExpiry);
+                entry.holdMaxExpiresAt = effectiveCeiling;
                 entry.snapshot = new SharedCircuitSnapshot(
                     SharedCircuitStatus.HELD,
                     entry.snapshot.epoch(),
@@ -128,7 +128,9 @@ public final class InMemorySharedCircuitStateStore implements SharedCircuitState
                 request.reason(),
                 nowMillis,
                 expiresAt);
-            entry.buckets.clear();
+            entry.holdMaxExpiresAt = request.maxCumulativeDuration()
+                .map(limit -> nowMillis.plus(limit).truncatedTo(ChronoUnit.MILLIS));
+            entry.failureEvents.clear();
             entry.probes.clear();
             entry.snapshot = new SharedCircuitSnapshot(
                 SharedCircuitStatus.HELD,
@@ -175,7 +177,8 @@ public final class InMemorySharedCircuitStateStore implements SharedCircuitState
                     "Circuit '" + identity.value() + "' is held by '" + active.holdId()
                         + "', not '" + normalizedExpected.orElseThrow() + "'"));
             }
-            entry.buckets.clear();
+            entry.holdMaxExpiresAt = Optional.empty();
+            entry.failureEvents.clear();
             entry.probes.clear();
             entry.snapshot = new SharedCircuitSnapshot(
                 SharedCircuitStatus.CLOSED,
@@ -212,23 +215,28 @@ public final class InMemorySharedCircuitStateStore implements SharedCircuitState
                 return CompletableFuture.completedFuture(entry.snapshot);
             }
             validateAndBindPolicyFingerprint(identity, entry, policy);
-            pruneBuckets(entry.buckets, policy, observedAt);
-            long bucket = bucketStart(policy, observedAt);
-            entry.buckets.merge(bucket, failures, Integer::sum);
-            int totalFailures = entry.buckets.values().stream().mapToInt(Integer::intValue).sum();
-            entry.snapshot = totalFailures >= policy.failureThreshold()
-                ? new SharedCircuitSnapshot(
+            pruneFailureEvents(entry.failureEvents, policy, observedAt);
+            entry.failureEvents.addLast(new FailureEvent(observedAt, failures));
+            long totalFailures = 0L;
+            for (FailureEvent event : entry.failureEvents) {
+                totalFailures += event.count();
+            }
+            if (totalFailures >= policy.failureThreshold()) {
+                entry.failureEvents.clear();
+                entry.snapshot = new SharedCircuitSnapshot(
                     SharedCircuitStatus.OPEN,
                     entry.snapshot.epoch() + 1L,
                     entry.snapshot.version() + 1L,
                     observedAt.plus(policy.openDuration()),
-                    Optional.empty())
-                : new SharedCircuitSnapshot(
+                    Optional.empty());
+            } else {
+                entry.snapshot = new SharedCircuitSnapshot(
                     SharedCircuitStatus.CLOSED,
                     entry.snapshot.epoch(),
                     entry.snapshot.version() + 1L,
                     Instant.MIN,
                     Optional.empty());
+            }
             return CompletableFuture.completedFuture(entry.snapshot);
         }
     }
@@ -333,7 +341,7 @@ public final class InMemorySharedCircuitStateStore implements SharedCircuitState
             }
             entry.probes.remove(probe.slot());
             if (outcome == CircuitOutcome.SUCCESS) {
-                entry.buckets.clear();
+                entry.failureEvents.clear();
                 entry.probes.clear();
                 entry.snapshot = new SharedCircuitSnapshot(
                     SharedCircuitStatus.CLOSED,
@@ -356,7 +364,8 @@ public final class InMemorySharedCircuitStateStore implements SharedCircuitState
 
     private static void reconcileExpiredHold(CircuitEntry entry, Instant now) {
         if (entry.snapshot.status() == SharedCircuitStatus.HELD && !now.isBefore(entry.snapshot.openUntil())) {
-            entry.buckets.clear();
+            entry.holdMaxExpiresAt = Optional.empty();
+            entry.failureEvents.clear();
             entry.probes.clear();
             entry.snapshot = new SharedCircuitSnapshot(
                 SharedCircuitStatus.CLOSED,
@@ -365,6 +374,18 @@ public final class InMemorySharedCircuitStateStore implements SharedCircuitState
                 Instant.MIN,
                 Optional.empty());
         }
+    }
+
+    private static Optional<Instant> tighterCeiling(Optional<Instant> first, Optional<Instant> second) {
+        if (first.isEmpty()) {
+            return second;
+        }
+        if (second.isEmpty()) {
+            return first;
+        }
+        Instant firstInstant = first.orElseThrow();
+        Instant secondInstant = second.orElseThrow();
+        return Optional.of(firstInstant.isBefore(secondInstant) ? firstInstant : secondInstant);
     }
 
     private static void validatePolicyFingerprint(
@@ -391,14 +412,9 @@ public final class InMemorySharedCircuitStateStore implements SharedCircuitState
         }
     }
 
-    private static void pruneBuckets(Map<Long, Integer> buckets, CircuitPolicy policy, Instant now) {
-        long cutoff = now.minus(policy.failureWindow()).toEpochMilli();
-        buckets.entrySet().removeIf(entry -> entry.getKey() < cutoff || entry.getValue() <= 0);
-    }
-
-    private static long bucketStart(CircuitPolicy policy, Instant instant) {
-        long width = Math.max(1L, policy.failureWindow().toMillis() / BUCKET_COUNT);
-        return Math.floorDiv(instant.toEpochMilli(), width) * width;
+    private static void pruneFailureEvents(Deque<FailureEvent> events, CircuitPolicy policy, Instant now) {
+        Instant cutoff = now.minus(policy.failureWindow());
+        events.removeIf(event -> event.observedAt().isBefore(cutoff) || event.count() <= 0);
     }
 
     private static String fingerprint(CircuitPolicy policy) {
@@ -417,10 +433,14 @@ public final class InMemorySharedCircuitStateStore implements SharedCircuitState
         }
     }
 
+    private record FailureEvent(Instant observedAt, int count) {
+    }
+
     private static final class CircuitEntry {
         private SharedCircuitSnapshot snapshot = SharedCircuitSnapshot.closed();
         private String fingerprint = "";
-        private final Map<Long, Integer> buckets = new HashMap<>();
+        private Optional<Instant> holdMaxExpiresAt = Optional.empty();
+        private final Deque<FailureEvent> failureEvents = new ArrayDeque<>();
         private final Map<Integer, SharedCircuitProbe> probes = new HashMap<>();
     }
 }

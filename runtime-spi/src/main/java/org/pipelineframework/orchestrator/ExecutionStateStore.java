@@ -594,7 +594,12 @@ public interface ExecutionStateStore {
         int limit,
         java.util.Set<String> excludedWaitRetryCircuitIdentities
     ) {
-        return findDueExecutions(nowEpochMs, limit);
+        if (excludedWaitRetryCircuitIdentities == null || excludedWaitRetryCircuitIdentities.isEmpty()) {
+            return findDueExecutions(nowEpochMs, limit);
+        }
+        return Uni.createFrom().failure(new UnsupportedOperationException(
+            "ExecutionStateStore provider '" + providerName()
+                + "' does not support excluding held circuit identities before limiting due executions"));
     }
 
     /**

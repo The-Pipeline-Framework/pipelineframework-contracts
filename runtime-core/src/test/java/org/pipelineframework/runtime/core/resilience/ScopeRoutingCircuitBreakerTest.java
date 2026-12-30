@@ -40,6 +40,18 @@ class ScopeRoutingCircuitBreakerTest {
         store.releaseMaintenanceHold(id, Optional.of("hold-1"), clock.instant()).toCompletableFuture().join();
         router.invalidateShared(id);
         assertTrue(router.checkMaintenanceHold(id).toCompletableFuture().join().isEmpty());
+
+        // Verify the 3-arg observeAuthoritativeState preserves pre-call observedAt through decorators.
+        Instant staleObservedAt = clock.instant().minusSeconds(10);
+        store.placeMaintenanceHold(
+            id,
+            new SharedCircuitHoldRequest("hold-2", "ops", "cutover-2", Duration.ofSeconds(30)),
+            clock.instant()).toCompletableFuture().join();
+        router.observeAuthoritativeState(id, SharedCircuitSnapshot.closed(), staleObservedAt);
+        CircuitDecision afterStaleObservation = router.checkMaintenanceHold(id).toCompletableFuture().join().orElseThrow();
+        assertEquals(
+            CircuitOpenReason.MAINTENANCE_HOLD,
+            assertInstanceOf(CircuitDecision.Rejected.class, afterStaleObservation).open().reason());
     }
 
     private static final class DecoratingSharedBreaker implements CircuitBreaker, SharedCircuitMaintenanceSupport {
@@ -57,6 +69,15 @@ class ScopeRoutingCircuitBreakerTest {
         @Override
         public CompletionStage<Optional<CircuitDecision>> checkMaintenanceHold(CircuitIdentity identity) {
             return delegate.checkMaintenanceHold(identity);
+        }
+
+        @Override
+        public void observeAuthoritativeState(
+            CircuitIdentity identity,
+            SharedCircuitSnapshot snapshot,
+            Instant observedAt
+        ) {
+            delegate.observeAuthoritativeState(identity, snapshot, observedAt);
         }
 
         @Override

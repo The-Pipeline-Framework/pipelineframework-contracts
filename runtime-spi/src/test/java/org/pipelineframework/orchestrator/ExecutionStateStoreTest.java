@@ -149,6 +149,20 @@ class ExecutionStateStoreTest {
         assertThrows(IllegalArgumentException.class, () -> new InFlightExecutionObservation(0, -1));
     }
 
+    @Test
+    void defaultFindDueExecutionsExcludingCircuitsDelegatesWhenEmptyAndFailsClosedOtherwise() {
+        ExecutionStateStore store = new TestExecutionStateStore();
+        long now = System.currentTimeMillis();
+
+        assertEquals(1, store.findDueExecutionsExcludingCircuits(now, 10, java.util.Set.of()).await().indefinitely().size());
+        assertEquals(1, store.findDueExecutionsExcludingCircuits(now, 10, null).await().indefinitely().size());
+
+        UnsupportedOperationException error = assertThrows(UnsupportedOperationException.class, () ->
+            store.findDueExecutionsExcludingCircuits(now, 10, java.util.Set.of("orders-db"))
+                .await().indefinitely());
+        assertTrue(error.getMessage().contains("does not support excluding held circuit identities"));
+    }
+
     private static class TestExecutionStateStore implements ExecutionStateStore {
         @Override
         public Uni<CreateExecutionResult> createOrGetExecution(ExecutionCreateCommand command) {

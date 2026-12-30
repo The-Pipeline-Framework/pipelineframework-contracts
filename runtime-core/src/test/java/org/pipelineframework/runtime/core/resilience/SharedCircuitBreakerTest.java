@@ -420,6 +420,51 @@ class SharedCircuitBreakerTest {
         // Must reject with MAINTENANCE_HOLD (and Instant.MAX must not overflow maintenanceNotBefore).
         CircuitDecision.Rejected rejected = assertInstanceOf(CircuitDecision.Rejected.class, probeAttempt.join());
         assertEquals(CircuitOpenReason.MAINTENANCE_HOLD, rejected.open().reason());
+        assertEquals(1, store.neutralProbeCompletions);
+    }
+
+    @Test
+    void acquireProbeFailsClosedAndReleasesProbeWhenInvalidatedOrStaleWhileInFlight() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-30T15:00:00Z"));
+        FakeStore store = new FakeStore(clock);
+        SharedCircuitBreaker breaker = new SharedCircuitBreaker(
+            store, clock, Duration.ofSeconds(1), Duration.ofSeconds(2), Duration.ofSeconds(3),
+            CircuitBreakerListener.NOOP);
+
+        // 1. Invalidate while acquireHalfOpenProbe is in flight -> effective is not fresh -> Unavailable + NEUTRAL release.
+        permit(breaker.acquire(IDENTITY, POLICY)).healthFailure().toCompletableFuture().join();
+        clock.advance(Duration.ofSeconds(11));
+        store.holdProbes = true;
+        CompletableFuture<CircuitDecision> invalidatedProbeAttempt = breaker.acquire(IDENTITY, POLICY).toCompletableFuture();
+        breaker.invalidate(IDENTITY);
+        SharedCircuitSnapshot halfOpen = new SharedCircuitSnapshot(SharedCircuitStatus.HALF_OPEN, 2L, 2L, Instant.MIN);
+        SharedCircuitProbe leased = new SharedCircuitProbe(2L, 0, "tok-inv", clock.instant().plusSeconds(30));
+        store.state = halfOpen;
+        store.probes.put(0, leased);
+        store.pendingProbes.get(0).complete(new SharedCircuitProbeDecision(halfOpen, Optional.of(leased), clock.instant()));
+
+        assertInstanceOf(CircuitDecision.Unavailable.class, invalidatedProbeAttempt.join());
+        assertEquals(1, store.neutralProbeCompletions);
+        assertTrue(store.probes.isEmpty(), "Undelivered probe slot should be released neutrally");
+
+        // 2. Delayed probe response past maxStateStaleness -> Unavailable + NEUTRAL release.
+        CircuitIdentity slowId = new CircuitIdentity("slow-probe");
+        store.holdProbes = false;
+        store.state = SharedCircuitSnapshot.closed();
+        permit(breaker.acquire(slowId, POLICY)).healthFailure().toCompletableFuture().join();
+        clock.advance(Duration.ofSeconds(11));
+        store.holdProbes = true;
+        CompletableFuture<CircuitDecision> slowProbeAttempt = breaker.acquire(slowId, POLICY).toCompletableFuture();
+        clock.advance(Duration.ofSeconds(2)); // > maxStateStaleness (1s) while probe lease is still unexpired (30s)
+        SharedCircuitSnapshot slowHalfOpen = new SharedCircuitSnapshot(SharedCircuitStatus.HALF_OPEN, 2L, 2L, Instant.MIN);
+        SharedCircuitProbe slowLeased = new SharedCircuitProbe(2L, 0, "tok-slow", clock.instant().plusSeconds(30));
+        store.state = slowHalfOpen;
+        store.probes.put(0, slowLeased);
+        store.pendingProbes.get(1).complete(new SharedCircuitProbeDecision(slowHalfOpen, Optional.of(slowLeased), clock.instant()));
+
+        assertInstanceOf(CircuitDecision.Unavailable.class, slowProbeAttempt.join());
+        assertEquals(2, store.neutralProbeCompletions);
+        assertTrue(store.probes.isEmpty(), "Delayed undelivered probe slot should be released neutrally");
     }
 
     @Test
@@ -494,6 +539,7 @@ class SharedCircuitBreakerTest {
         private final List<Instant> observedFailureTimes = new ArrayList<>();
         private int reads;
         private int failureWrites;
+        private int neutralProbeCompletions;
         private boolean failReads;
         private boolean holdReads;
         private boolean holdProbes;
@@ -584,6 +630,9 @@ class SharedCircuitBreakerTest {
             CircuitIdentity identity, CircuitPolicy policy, SharedCircuitProbe probe, CircuitOutcome outcome, Instant completedAt) {
             if (failProbeCompletions) {
                 return CompletableFuture.failedFuture(new IllegalStateException("probe completion failed"));
+            }
+            if (outcome == CircuitOutcome.NEUTRAL) {
+                neutralProbeCompletions++;
             }
             SharedCircuitProbe current = probes.get(probe.slot());
             if (current != null && current.leaseToken().equals(probe.leaseToken()) && current.epoch() == state.epoch()) {

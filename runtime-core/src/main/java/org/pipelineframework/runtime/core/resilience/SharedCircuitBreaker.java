@@ -272,14 +272,19 @@ public final class SharedCircuitBreaker implements CircuitBreaker, SharedCircuit
                 Instant decisionNow = clock.instant();
                 SharedCircuitStatus effectiveStatus = effective.snapshot().status();
                 if (effectiveStatus == SharedCircuitStatus.HELD) {
+                    if (decision.permitted()) {
+                        releaseUndeliveredProbe(key, decision.probe().orElseThrow(), decisionNow);
+                    }
                     return decisionNow.isBefore(effective.snapshot().openUntil())
                         ? rejectedMaintenance(key.identity(), decisionNow, effective.snapshot().openUntil())
                         : unavailable(key.identity(), decisionNow);
                 }
                 if (decision.permitted()) {
                     SharedCircuitProbe probe = decision.probe().orElseThrow();
-                    if (effective.snapshot().epoch() != decision.snapshot().epoch()
+                    if (!effective.isFresh(decisionNow, maxStateStaleness)
+                        || effective.snapshot().epoch() != decision.snapshot().epoch()
                         || !decisionNow.isBefore(probe.expiresAt())) {
+                        releaseUndeliveredProbe(key, probe, decisionNow);
                         return unavailable(key.identity(), decisionNow);
                     }
                     return new CircuitDecision.Permitted(new SharedPermit(key, probe));
@@ -296,6 +301,18 @@ public final class SharedCircuitBreaker implements CircuitBreaker, SharedCircuit
                 return rejected(key.identity(), key.policy(), decision.notBefore(), reason);
             })
             .exceptionally(error -> unavailable(key.identity(), clock.instant()));
+    }
+
+    private void releaseUndeliveredProbe(CacheKey key, SharedCircuitProbe probe, Instant now) {
+        try {
+            CompletionStage<Void> release = store.completeProbe(
+                key.identity(), key.policy(), probe, CircuitOutcome.NEUTRAL, now);
+            if (release != null) {
+                release.exceptionally(ignored -> null);
+            }
+        } catch (RuntimeException ignored) {
+            // Best-effort cleanup of an undelivered probe lease.
+        }
     }
 
     private CircuitDecision permitted(CacheKey key) {

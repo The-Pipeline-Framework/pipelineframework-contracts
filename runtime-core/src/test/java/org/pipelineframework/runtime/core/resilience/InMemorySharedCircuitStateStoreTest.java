@@ -319,6 +319,15 @@ class InMemorySharedCircuitStateStoreTest {
             clock.instant()).toCompletableFuture().join();
         assertEquals(Instant.parse("2026-12-30T15:01:00Z"), renewed.openUntil());
 
+        // Subsequent 4-arg renewal (omitting maxCumulativeDuration) MUST still honour the persisted T+60s ceiling.
+        clock.advance(Duration.ofSeconds(10));
+        CompletionException uncappedRenewal = assertThrows(CompletionException.class, () ->
+            store.placeMaintenanceHold(
+                IDENTITY,
+                new SharedCircuitHoldRequest("hold-cap", "ops", "cutover", Duration.ofSeconds(30)),
+                clock.instant()).toCompletableFuture().join());
+        assertInstanceOf(IllegalArgumentException.class, uncappedRenewal.getCause());
+
         // Fenced HELD read/acquireHalfOpenProbe on cold held circuit does NOT bind fingerprint prematurely.
         CircuitPolicy altPolicy = new CircuitPolicy(
             CircuitScope.SHARED_DEPENDENCY, 5, Duration.ofMinutes(2), Duration.ofSeconds(20), 2,
@@ -327,6 +336,33 @@ class InMemorySharedCircuitStateStoreTest {
             .toCompletableFuture().join().permitted());
         assertEquals(SharedCircuitStatus.HELD,
             store.read(IDENTITY, altPolicy, clock.instant()).toCompletableFuture().join().status());
+    }
+
+    @Test
+    void failureWindowUsesExactTimestampsWithoutBucketBoundaryUnderCounting() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-30T15:00:00.900Z"));
+        InMemorySharedCircuitStateStore store = new InMemorySharedCircuitStateStore(clock);
+        CircuitPolicy twoInSixty = new CircuitPolicy(
+            CircuitScope.SHARED_DEPENDENCY, 2, Duration.ofSeconds(60), Duration.ofSeconds(10), 1,
+            Duration.ofSeconds(1), Duration.ofSeconds(30));
+
+        SharedCircuitSnapshot first = store.recordHealthFailures(IDENTITY, twoInSixty, 1, clock.instant())
+            .toCompletableFuture().join();
+        assertEquals(SharedCircuitStatus.CLOSED, first.status());
+
+        // 59.2s later is strictly within the 60s window (even across a 1s bucket boundary).
+        clock.advance(Duration.ofMillis(59_200));
+        SharedCircuitSnapshot second = store.recordHealthFailures(IDENTITY, twoInSixty, 1, clock.instant())
+            .toCompletableFuture().join();
+        assertEquals(SharedCircuitStatus.OPEN, second.status());
+
+        // Failures strictly outside the 60s window still expire cleanly.
+        CircuitIdentity separate = new CircuitIdentity("separate-db");
+        store.recordHealthFailures(separate, twoInSixty, 1, clock.instant()).toCompletableFuture().join();
+        clock.advance(Duration.ofMillis(60_001));
+        SharedCircuitSnapshot afterExpiry = store.recordHealthFailures(separate, twoInSixty, 1, clock.instant())
+            .toCompletableFuture().join();
+        assertEquals(SharedCircuitStatus.CLOSED, afterExpiry.status());
     }
 
     private static final class MutableClock extends Clock {
