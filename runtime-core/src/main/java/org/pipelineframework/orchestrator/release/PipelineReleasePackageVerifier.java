@@ -107,7 +107,8 @@ public final class PipelineReleasePackageVerifier {
         }
         String modulePath = handler.substring(0, sep).replace('.', '/');
         String symbolName = handler.substring(sep + 1);
-        for (String candidateName : new String[] {modulePath + ".py", modulePath + "/__init__.py"}) {
+        // Python resolves a package directory (<module>/__init__.py) before a sibling module (<module>.py).
+        for (String candidateName : new String[] {modulePath + "/__init__.py", modulePath + ".py"}) {
             var candidate = zip.getEntry(candidateName);
             if (candidate != null && !candidate.isDirectory()) {
                 try (var input = zip.getInputStream(candidate)) {
@@ -206,19 +207,74 @@ public final class PipelineReleasePackageVerifier {
     private static boolean definesPythonHandlerSymbol(String strippedSource, String symbolName) {
         String quoted = java.util.regex.Pattern.quote(symbolName);
         java.util.regex.Pattern defPattern = java.util.regex.Pattern.compile(
-            "(?m)^(?:async[ \\t]+)?def[ \\t]+" + quoted + "[ \\t]*\\(");
-        if (defPattern.matcher(strippedSource).find()) {
-            return true;
-        }
+            "^(?:async[ \\t]+)?def[ \\t]+" + quoted + "[ \\t]*\\(");
         java.util.regex.Pattern assignPattern = java.util.regex.Pattern.compile(
-            "(?m)^" + quoted + "(?:[ \\t]*:[^=\\n]+)?[ \\t]*=(?!=)");
-        if (assignPattern.matcher(strippedSource).find()) {
-            return true;
-        }
+            "^" + quoted + "(?:[ \\t]*:[^=\\n]+)?[ \\t]*=(?!=)");
         java.util.regex.Pattern fromImportPattern = java.util.regex.Pattern.compile(
-            "(?m)^from[ \\t]+[^\\n]+?[ \\t]+import[ \\t]+(?:\\([^)]*\\b" + quoted
-                + "\\b(?![ \\t]+as\\b)[^)]*\\)|[^\\n]*\\b" + quoted + "\\b(?![ \\t]+as\\b))");
-        return fromImportPattern.matcher(strippedSource).find();
+            "^from[ \\t]+[^\\n]+?[ \\t]+import[ \\t]+.*\\b" + quoted + "\\b(?![ \\t]+as\\b)");
+        java.util.regex.Pattern importAsPattern = java.util.regex.Pattern.compile(
+            "^import[ \\t]+[^\\n]+?[ \\t]+as[ \\t]+" + quoted + "\\b");
+        java.util.regex.Pattern fromImportOpenParen = java.util.regex.Pattern.compile(
+            "^from[ \\t]+[^\\n]+?[ \\t]+import[ \\t]*\\(");
+        java.util.regex.Pattern parenImportSymbol = java.util.regex.Pattern.compile(
+            "\\b" + quoted + "\\b(?![ \\t]+as\\b)");
+        java.util.regex.Pattern nonModuleScopeHeader = java.util.regex.Pattern.compile(
+            "^(?:class|(?:async[ \\t]+)?def)[ \\t]+");
+
+        java.util.ArrayDeque<Integer> nonModuleScopeIndents = new java.util.ArrayDeque<>();
+        boolean inModuleFromImportParens = false;
+
+        for (String line : strippedSource.split("\n", -1)) {
+            int indent = 0;
+            int idx = 0;
+            while (idx < line.length()) {
+                char ch = line.charAt(idx);
+                if (ch == ' ') {
+                    indent++;
+                    idx++;
+                } else if (ch == '\t') {
+                    indent += 4;
+                    idx++;
+                } else {
+                    break;
+                }
+            }
+            if (idx == line.length()) {
+                continue;
+            }
+            String trimmed = line.substring(idx);
+            if (inModuleFromImportParens) {
+                int closeIdx = trimmed.indexOf(')');
+                String segment = closeIdx >= 0 ? trimmed.substring(0, closeIdx) : trimmed;
+                if (parenImportSymbol.matcher(segment).find()) {
+                    return true;
+                }
+                if (closeIdx >= 0) {
+                    inModuleFromImportParens = false;
+                }
+                continue;
+            }
+
+            while (!nonModuleScopeIndents.isEmpty() && indent <= nonModuleScopeIndents.peek()) {
+                nonModuleScopeIndents.pop();
+            }
+            boolean atModuleScope = nonModuleScopeIndents.isEmpty();
+            if (atModuleScope) {
+                if (defPattern.matcher(trimmed).find()
+                    || assignPattern.matcher(trimmed).find()
+                    || fromImportPattern.matcher(trimmed).find()
+                    || importAsPattern.matcher(trimmed).find()) {
+                    return true;
+                }
+                if (fromImportOpenParen.matcher(trimmed).find() && !trimmed.contains(")")) {
+                    inModuleFromImportParens = true;
+                }
+            }
+            if (nonModuleScopeHeader.matcher(trimmed).find()) {
+                nonModuleScopeIndents.push(indent);
+            }
+        }
+        return false;
     }
 
     /** Verifies that a Node.js Lambda handler {@code <module>.<export>} maps to a non-empty archive module exporting that symbol. */

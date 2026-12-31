@@ -196,14 +196,54 @@ class PolyglotPython313ReleaseContractTest {
                 "Must reject non-exported Python source:\n" + sneaky);
         }
 
-        // 0-byte index.py must fail closed immediately (never fall through to index/__init__.py).
-        Path zeroZip = temp.resolve("zero.zip");
-        writeZip(zeroZip, Map.of(
-            "index.py", new byte[0],
-            "index/__init__.py", "def handler(event, context): return {}\n".getBytes(StandardCharsets.UTF_8),
+        // Package __init__.py takes precedence over sibling module .py in Python:
+        // 0-byte index/__init__.py MUST fail closed even when index.py defines handler.
+        Path zeroPkgZip = temp.resolve("zero-pkg.zip");
+        writeZip(zeroPkgZip, Map.of(
+            "index/__init__.py", new byte[0],
+            "index.py", "def handler(event, context): return {}\n".getBytes(StandardCharsets.UTF_8),
             "META-INF/pipeline/pipeline-contract.json", contractBytes));
         assertThrows(IllegalArgumentException.class,
-            () -> new PipelineReleasePackageVerifier().verify(release, Map.of("py-worker", zeroZip), truthDir));
+            () -> new PipelineReleasePackageVerifier().verify(release, Map.of("py-worker", zeroPkgZip), truthDir));
+
+        // Non-empty index/__init__.py lacking handler MUST fail closed even when index.py defines handler.
+        Path shadowingPkgZip = temp.resolve("shadowing-pkg.zip");
+        writeZip(shadowingPkgZip, Map.of(
+            "index/__init__.py", "VERSION = '1.0'\n".getBytes(StandardCharsets.UTF_8),
+            "index.py", "def handler(event, context): return {}\n".getBytes(StandardCharsets.UTF_8),
+            "META-INF/pipeline/pipeline-contract.json", contractBytes));
+        assertThrows(IllegalArgumentException.class,
+            () -> new PipelineReleasePackageVerifier().verify(release, Map.of("py-worker", shadowingPkgZip), truthDir));
+
+        // 0-byte index.py (without index/__init__.py) MUST fail closed.
+        Path zeroModuleZip = temp.resolve("zero-module.zip");
+        writeZip(zeroModuleZip, Map.of(
+            "index.py", new byte[0],
+            "META-INF/pipeline/pipeline-contract.json", contractBytes));
+        assertThrows(IllegalArgumentException.class,
+            () -> new PipelineReleasePackageVerifier().verify(release, Map.of("py-worker", zeroModuleZip), truthDir));
+
+        // Module-level indented fallback handlers (try/except, if/else, multi-line import) MUST pass,
+        // while defs/assignments nested inside class/def MUST still fail closed.
+        for (String validModuleScope : List.of(
+            "try:\n    from fast_app import handler\nexcept ImportError:\n    def handler(event, context):\n        return {}\n",
+            "if True:\n    handler = lambda event, context: {'statusCode': 200}\n",
+            "from app import (\n    helper,\n    handler,\n)\n",
+            "import app_mod as handler\n")) {
+            Path okZip = temp.resolve("module-scope-" + Math.abs(validModuleScope.hashCode()) + ".zip");
+            writeZip(okZip, Map.of(
+                "index.py", validModuleScope.getBytes(StandardCharsets.UTF_8),
+                "META-INF/pipeline/pipeline-contract.json", contractBytes));
+            assertDoesNotThrow(
+                () -> new PipelineReleasePackageVerifier().verify(release, Map.of("py-worker", okZip), truthDir),
+                "Must accept module-scope handler:\n" + validModuleScope);
+        }
+        Path nestedDefZip = temp.resolve("nested-def.zip");
+        writeZip(nestedDefZip, Map.of(
+            "index.py", "def outer():\n    def handler(event, context):\n        return {}\n    handler = lambda e, c: {}\n".getBytes(StandardCharsets.UTF_8),
+            "META-INF/pipeline/pipeline-contract.json", contractBytes));
+        assertThrows(IllegalArgumentException.class,
+            () -> new PipelineReleasePackageVerifier().verify(release, Map.of("py-worker", nestedDefZip), truthDir));
 
         // Malformed read-queries.json fails StrictJsonReader.
         var readRelease = new PipelineReleaseDescriptor(
