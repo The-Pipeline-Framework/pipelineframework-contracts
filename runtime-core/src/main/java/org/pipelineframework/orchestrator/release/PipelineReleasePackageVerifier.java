@@ -42,14 +42,15 @@ public final class PipelineReleasePackageVerifier {
             }
         }
         if (!expected.containsKey(PipelineContractDescriptor.RESOURCE_PATH)) throw new IllegalArgumentException("Compiled Truth Contract is missing");
-        boolean polyglotNode22 = PipelineReleaseDeployment.isPolyglotNodejs22Profile(release.deployment().profile());
-        if (polyglotNode22) {
+        boolean polyglot = PipelineReleaseDeployment.isPolyglotProfile(release.deployment().profile());
+        boolean polyglotPython313 = PipelineReleaseDeployment.isPolyglotPython313Profile(release.deployment().profile());
+        if (polyglot) {
             boolean hasReadQueriesResource = expected.containsKey(PipelineReadQueriesDescriptor.RESOURCE_PATH);
             boolean hasReadQueryEntry = release.deployment().entries().stream().anyMatch(entry ->
                 PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_READ_QUERY_HOST.equals(entry.trigger()));
             if (hasReadQueriesResource != hasReadQueryEntry) {
                 throw new IllegalArgumentException(
-                    "Polyglot Node.js 22 read-queries.json presence (" + hasReadQueriesResource
+                    "Polyglot read-queries.json presence (" + hasReadQueriesResource
                         + ") must match " + PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_READ_QUERY_HOST
                         + " entry presence (" + hasReadQueryEntry + ")");
             }
@@ -82,7 +83,11 @@ public final class PipelineReleasePackageVerifier {
                     var capabilities = PipelineReleaseRuntimeCapabilities.parse(runtimeFacts);
                     stores.forEach(capabilities::requireRecoverable);
                 }
-                if (polyglotNode22) {
+                if (polyglotPython313) {
+                    verifyPythonHandlerEntry(zip, entry.entryClass());
+                    continue;
+                }
+                if (polyglot) {
                     verifyNodejsHandlerEntry(zip, entry.entryClass());
                     continue;
                 }
@@ -92,6 +97,184 @@ public final class PipelineReleasePackageVerifier {
                 }
             }
         }
+    }
+
+    /** Verifies that a Python Lambda handler {@code <module>.<symbol>} maps to a non-empty {@code .py} module defining that symbol. */
+    private static void verifyPythonHandlerEntry(ZipFile zip, String handler) throws IOException {
+        int sep = handler.lastIndexOf('.');
+        if (sep <= 0 || sep == handler.length() - 1) {
+            throw new IllegalArgumentException("Invalid Python Lambda handler: " + handler);
+        }
+        String modulePath = handler.substring(0, sep).replace('.', '/');
+        String symbolName = handler.substring(sep + 1);
+        // Python resolves a package directory (<module>/__init__.py) before a sibling module (<module>.py).
+        for (String candidateName : new String[] {modulePath + "/__init__.py", modulePath + ".py"}) {
+            var candidate = zip.getEntry(candidateName);
+            if (candidate != null && !candidate.isDirectory()) {
+                try (var input = zip.getInputStream(candidate)) {
+                    byte[] bytes = readBounded(input, MAX_PACKAGE_BYTES);
+                    if (bytes.length == 0) {
+                        throw new IllegalArgumentException(
+                            "Selected Python Lambda handler module is empty: " + candidate.getName());
+                    }
+                    String rawSource = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                    String stripped = stripPythonCommentsAndStrings(rawSource);
+                    if (!definesPythonHandlerSymbol(stripped, symbolName)) {
+                        throw new IllegalArgumentException(
+                            "Python Lambda handler module '" + candidate.getName()
+                                + "' does not define symbol '" + symbolName + "'");
+                    }
+                    return;
+                }
+            }
+        }
+        throw new IllegalArgumentException(
+            "Selected Python Lambda handler module is absent or empty for handler " + handler);
+    }
+
+    /** Strips Python {@code #} line comments and quoted string/docstring literals while preserving line structure. */
+    private static String stripPythonCommentsAndStrings(String source) {
+        String normalized = source.startsWith("\uFEFF") ? source.substring(1) : source;
+        normalized = normalized.replace("\r\n", "\n").replace('\r', '\n');
+        StringBuilder out = new StringBuilder(normalized.length());
+        int len = normalized.length();
+        int i = 0;
+        while (i < len) {
+            char c = normalized.charAt(i);
+            if (c == '#') {
+                while (i < len && normalized.charAt(i) != '\n') {
+                    i++;
+                }
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                boolean triple = i + 2 < len
+                    && normalized.charAt(i + 1) == c
+                    && normalized.charAt(i + 2) == c;
+                if (triple) {
+                    i += 3;
+                    out.append("\"\"");
+                    while (i < len) {
+                        char sc = normalized.charAt(i);
+                        if (sc == '\\' && i + 1 < len) {
+                            if (normalized.charAt(i + 1) == '\n') {
+                                out.append('\n');
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        if (sc == c && i + 2 < len
+                            && normalized.charAt(i + 1) == c
+                            && normalized.charAt(i + 2) == c) {
+                            i += 3;
+                            break;
+                        }
+                        if (sc == '\n') {
+                            out.append('\n');
+                        }
+                        i++;
+                    }
+                } else {
+                    i++;
+                    out.append("\"\"");
+                    while (i < len) {
+                        char sc = normalized.charAt(i);
+                        if (sc == '\\' && i + 1 < len) {
+                            if (normalized.charAt(i + 1) == '\n') {
+                                out.append('\n');
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        i++;
+                        if (sc == c) {
+                            break;
+                        }
+                        if (sc == '\n') {
+                            out.append('\n');
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
+    }
+
+    private static boolean definesPythonHandlerSymbol(String strippedSource, String symbolName) {
+        String quoted = java.util.regex.Pattern.quote(symbolName);
+        java.util.regex.Pattern defPattern = java.util.regex.Pattern.compile(
+            "^(?:async[ \\t]+)?def[ \\t]+" + quoted + "[ \\t]*\\(");
+        java.util.regex.Pattern assignPattern = java.util.regex.Pattern.compile(
+            "^" + quoted + "(?:[ \\t]*:[^=\\n]+)?[ \\t]*=(?!=)");
+        java.util.regex.Pattern fromImportPattern = java.util.regex.Pattern.compile(
+            "^from[ \\t]+[^\\n]+?[ \\t]+import[ \\t]+.*\\b" + quoted + "\\b(?![ \\t]+as\\b)");
+        java.util.regex.Pattern importAsPattern = java.util.regex.Pattern.compile(
+            "^import[ \\t]+[^\\n]+?[ \\t]+as[ \\t]+" + quoted + "\\b");
+        java.util.regex.Pattern fromImportOpenParen = java.util.regex.Pattern.compile(
+            "^from[ \\t]+[^\\n]+?[ \\t]+import[ \\t]*\\(");
+        java.util.regex.Pattern parenImportSymbol = java.util.regex.Pattern.compile(
+            "\\b" + quoted + "\\b(?![ \\t]+as\\b)");
+        java.util.regex.Pattern nonModuleScopeHeader = java.util.regex.Pattern.compile(
+            "^(?:class|(?:async[ \\t]+)?def)[ \\t]+");
+
+        java.util.ArrayDeque<Integer> nonModuleScopeIndents = new java.util.ArrayDeque<>();
+        boolean inModuleFromImportParens = false;
+
+        for (String line : strippedSource.split("\n", -1)) {
+            int indent = 0;
+            int idx = 0;
+            while (idx < line.length()) {
+                char ch = line.charAt(idx);
+                if (ch == ' ') {
+                    indent++;
+                    idx++;
+                } else if (ch == '\t') {
+                    indent += 4;
+                    idx++;
+                } else {
+                    break;
+                }
+            }
+            if (idx == line.length()) {
+                continue;
+            }
+            String trimmed = line.substring(idx);
+            if (inModuleFromImportParens) {
+                int closeIdx = trimmed.indexOf(')');
+                String segment = closeIdx >= 0 ? trimmed.substring(0, closeIdx) : trimmed;
+                if (parenImportSymbol.matcher(segment).find()) {
+                    return true;
+                }
+                if (closeIdx >= 0) {
+                    inModuleFromImportParens = false;
+                }
+                continue;
+            }
+
+            while (!nonModuleScopeIndents.isEmpty() && indent <= nonModuleScopeIndents.peek()) {
+                nonModuleScopeIndents.pop();
+            }
+            boolean atModuleScope = nonModuleScopeIndents.isEmpty();
+            if (atModuleScope) {
+                if (defPattern.matcher(trimmed).find()
+                    || assignPattern.matcher(trimmed).find()
+                    || fromImportPattern.matcher(trimmed).find()
+                    || importAsPattern.matcher(trimmed).find()) {
+                    return true;
+                }
+                if (fromImportOpenParen.matcher(trimmed).find() && !trimmed.contains(")")) {
+                    inModuleFromImportParens = true;
+                }
+            }
+            if (nonModuleScopeHeader.matcher(trimmed).find()) {
+                nonModuleScopeIndents.push(indent);
+            }
+        }
+        return false;
     }
 
     /** Verifies that a Node.js Lambda handler {@code <module>.<export>} maps to a non-empty archive module exporting that symbol. */

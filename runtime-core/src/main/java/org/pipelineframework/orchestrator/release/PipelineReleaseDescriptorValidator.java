@@ -18,6 +18,8 @@ public final class PipelineReleaseDescriptorValidator {
         Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]*(\\.[A-Za-z_$][A-Za-z0-9_$]*)*");
     private static final Pattern NODEJS_HANDLER =
         Pattern.compile("(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\\.[A-Za-z_$][A-Za-z0-9_$]*");
+    private static final Pattern PYTHON_HANDLER =
+        Pattern.compile("(?:[A-Za-z_][A-Za-z0-9_]*[/.])*[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z_][A-Za-z0-9_]*");
 
     public void validate(PipelineReleaseDescriptor descriptor) {
         if (descriptor == null) {
@@ -85,7 +87,9 @@ public final class PipelineReleaseDescriptorValidator {
         var deployment = descriptor.deployment();
         if (deployment == null) return;
         String profile = requireText(deployment.profile(), "deployment profile");
-        boolean polyglotNode22 = PipelineReleaseDeployment.isPolyglotNodejs22Profile(profile);
+        boolean polyglot = PipelineReleaseDeployment.isPolyglotProfile(profile);
+        boolean polyglotPython313 = PipelineReleaseDeployment.isPolyglotPython313Profile(profile);
+        String expectedPolyglotRuntime = PipelineReleaseDeployment.expectedPolyglotRuntime(profile);
         if (deployment.workerProtocol() != null) {
             String declaredProtocol = requireText(deployment.workerProtocol(), "workerProtocol");
             if (!PipelineReleaseDeployment.isAllowedWorkerProtocol(declaredProtocol)) {
@@ -93,12 +97,12 @@ public final class PipelineReleaseDescriptorValidator {
                     "Unsupported workerProtocol '" + declaredProtocol + "'; expected one of "
                         + PipelineReleaseDeployment.ALLOWED_WORKER_PROTOCOLS);
             }
-            if (polyglotNode22 && !PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1.equals(declaredProtocol)) {
+            if (polyglot && !PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1.equals(declaredProtocol)) {
                 throw new IllegalArgumentException(
                     "Profile '" + profile + "' requires workerProtocol '"
                         + PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1 + "'");
             }
-            if (!polyglotNode22 && PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1.equals(declaredProtocol)) {
+            if (!polyglot && PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1.equals(declaredProtocol)) {
                 throw new IllegalArgumentException(
                     "workerProtocol '" + declaredProtocol + "' is valid only with a polyglot host profile");
             }
@@ -128,30 +132,32 @@ public final class PipelineReleaseDescriptorValidator {
             executableArtifacts.add(entry.artifactId());
             String runtimeId = requireText(entry.runtimeId(), "runtimeId");
             String trigger = requireText(entry.trigger(), "entry trigger");
-            if (polyglotNode22) {
+            if (polyglot) {
                 if (artifactKind != PipelineReleaseArtifactKind.LAMBDA_ZIP) {
                     throw new IllegalArgumentException(
-                        "Polyglot Node.js 22 profile requires lambda-zip artifact kind; found " + artifact.kind());
+                        "Polyglot profile '" + profile + "' requires lambda-zip artifact kind; found " + artifact.kind());
                 }
-                if (!PipelineReleaseDeployment.RUNTIME_NODEJS22.equals(runtimeId)) {
+                if (!expectedPolyglotRuntime.equals(runtimeId)) {
                     throw new IllegalArgumentException(
-                        "Polyglot Node.js 22 entry runtimeId must be '" + PipelineReleaseDeployment.RUNTIME_NODEJS22
+                        "Polyglot profile '" + profile + "' entry runtimeId must be '" + expectedPolyglotRuntime
                             + "'; found '" + runtimeId + "'");
                 }
                 if (!".".equals(requireText(entry.packagePath(), "packagePath"))
                     || !".".equals(requireText(entry.entryPackagePath(), "entryPackagePath"))) {
                     throw new IllegalArgumentException(
-                        "Polyglot Node.js 22 entry packagePath and entryPackagePath must be '.'");
+                        "Polyglot profile '" + profile + "' entry packagePath and entryPackagePath must be '.'");
                 }
                 String entryClass = requireText(entry.entryClass(), "entryClass");
-                if (!NODEJS_HANDLER.matcher(entryClass).matches()) {
+                Pattern handlerPattern = polyglotPython313 ? PYTHON_HANDLER : NODEJS_HANDLER;
+                if (!handlerPattern.matcher(entryClass).matches()) {
                     throw new IllegalArgumentException(
-                        "Polyglot Node.js 22 entryClass must be a Lambda handler '<module>.<export>': " + entryClass);
+                        "Polyglot profile '" + profile + "' entryClass must be a valid Lambda handler '<module>.<export>': "
+                            + entryClass);
                 }
                 if (!PipelineReleaseDeployment.ALLOWED_POLYGLOT_TRIGGERS.contains(trigger)) {
                     throw new IllegalArgumentException(
-                        "Unsupported polyglot Node.js 22 trigger '" + trigger + "'; expected one of "
-                            + PipelineReleaseDeployment.ALLOWED_POLYGLOT_TRIGGERS);
+                        "Unsupported polyglot trigger '" + trigger + "' for profile '" + profile
+                            + "'; expected one of " + PipelineReleaseDeployment.ALLOWED_POLYGLOT_TRIGGERS);
                 }
                 if (PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_HOST.equals(trigger)) {
                     primaryPolyglotCount++;
@@ -171,8 +177,8 @@ public final class PipelineReleaseDescriptorValidator {
                     throw new IllegalArgumentException("entryClass must be a Java binary class name");
                 if (PipelineReleaseDeployment.ALLOWED_POLYGLOT_TRIGGERS.contains(trigger)) {
                     throw new IllegalArgumentException(
-                        "Polyglot trigger '" + trigger + "' requires profile '"
-                            + PipelineReleaseDeployment.PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1 + "'");
+                        "Polyglot trigger '" + trigger + "' requires one of profiles "
+                            + PipelineReleaseDeployment.ALLOWED_POLYGLOT_PROFILES);
                 }
             }
             Set<String> used = new HashSet<>();
@@ -180,20 +186,20 @@ public final class PipelineReleaseDescriptorValidator {
                 if (!bindingIds.contains(id) || !used.add(id)) throw new IllegalArgumentException("Unknown or duplicate entry binding " + id);
             }
         }
-        if (polyglotNode22) {
+        if (polyglot) {
             if (primaryPolyglotCount != 1) {
                 throw new IllegalArgumentException(
-                    "Polyglot Node.js 22 deployment requires exactly one "
+                    "Polyglot deployment requires exactly one "
                         + PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_HOST + " entry");
             }
             if (connectorPolyglotCount > 1) {
                 throw new IllegalArgumentException(
-                    "Polyglot Node.js 22 deployment permits at most one "
+                    "Polyglot deployment permits at most one "
                         + PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_CONNECTOR_HOST + " entry");
             }
             if (readQueryPolyglotCount > 1) {
                 throw new IllegalArgumentException(
-                    "Polyglot Node.js 22 deployment permits at most one "
+                    "Polyglot deployment permits at most one "
                         + PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_READ_QUERY_HOST + " entry");
             }
         }
@@ -276,28 +282,29 @@ public final class PipelineReleaseDescriptorValidator {
             throw new IllegalArgumentException("Release descriptor contractVersion does not match Pipeline Contract");
         }
         if (descriptor.deployment() != null) {
-            boolean polyglotNode22 = PipelineReleaseDeployment.isPolyglotNodejs22Profile(
-                descriptor.deployment().profile());
-            if (polyglotNode22) {
+            String profile = descriptor.deployment().profile();
+            boolean polyglot = PipelineReleaseDeployment.isPolyglotProfile(profile);
+            if (polyglot) {
+                String expectedRuntime = PipelineReleaseDeployment.expectedPolyglotRuntime(profile);
                 if (contract.schemaVersion() < 3 || contract.canonicalTypes().isEmpty()) {
                     throw new IllegalArgumentException(
-                        "Polyglot Node.js 22 deployment requires a class-free schema v3 contract with canonicalTypes");
+                        "Polyglot deployment requires a class-free schema v3 contract with canonicalTypes");
                 }
                 for (PipelineBundleStepDescriptor step : contract.steps()) {
                     if (step.runtimeClass() != null && !step.runtimeClass().isBlank()) {
                         throw new IllegalArgumentException(
-                            "Polyglot Node.js 22 contract step '" + step.authoredName()
+                            "Polyglot contract step '" + step.authoredName()
                                 + "' must be class-free (runtimeClass absent)");
                     }
                     if (step.clientClass() != null && !step.clientClass().isBlank()) {
                         throw new IllegalArgumentException(
-                            "Polyglot Node.js 22 contract step '" + step.authoredName()
+                            "Polyglot contract step '" + step.authoredName()
                                 + "' must be class-free (clientClass absent)");
                     }
                     if (step.inputTypeId() == null || step.inputTypeId().isBlank()
                         || step.outputTypeId() == null || step.outputTypeId().isBlank()) {
                         throw new IllegalArgumentException(
-                            "Polyglot Node.js 22 contract step '" + step.authoredName()
+                            "Polyglot contract step '" + step.authoredName()
                                 + "' must declare inputTypeId and outputTypeId");
                     }
                 }
@@ -308,10 +315,9 @@ public final class PipelineReleaseDescriptorValidator {
                             "Pure polyglot function host entry '" + entry.entryId()
                                 + "' must not carry bindingIds (move bindings to connector or read-query entry)");
                     }
-                    if (!PipelineReleaseDeployment.RUNTIME_NODEJS22.equals(entry.runtimeId())) {
+                    if (!expectedRuntime.equals(entry.runtimeId())) {
                         throw new IllegalArgumentException(
-                            "Polyglot Node.js 22 entry runtimeId must be '"
-                                + PipelineReleaseDeployment.RUNTIME_NODEJS22 + "'");
+                            "Polyglot profile '" + profile + "' entry runtimeId must be '" + expectedRuntime + "'");
                     }
                 }
                 boolean hasPolyglotConnectorStep = contract.steps().stream()
@@ -321,7 +327,7 @@ public final class PipelineReleaseDescriptorValidator {
                         PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_CONNECTOR_HOST.equals(entry.trigger()));
                     if (!hasConnectorEntry) {
                         throw new IllegalArgumentException(
-                            "Polyglot Node.js 22 contract uses polyglot.connector step(s) but deployment has no "
+                            "Polyglot contract uses polyglot.connector step(s) but deployment has no "
                                 + PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_CONNECTOR_HOST + " entry");
                     }
                 }

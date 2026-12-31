@@ -19,6 +19,8 @@ public record PipelineReleaseDeployment(
     public static final String PROFILE_AWS_DURABLE_JAVA21_REST_WORKER_V1 = "aws-durable-java21-rest-worker-v1";
     /** Class-free Node.js 22 polyglot foreign host profile. */
     public static final String PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1 = "aws-durable-nodejs22-polyglot-host-v1";
+    /** Class-free Python 3.13 polyglot foreign host profile. */
+    public static final String PROFILE_AWS_DURABLE_PYTHON313_POLYGLOT_HOST_V1 = "aws-durable-python313-polyglot-host-v1";
 
     /** Default Coordinator-to-worker protocol for Java REST worker Lambdas. */
     public static final String WORKER_PROTOCOL_REST_V1 = "tpf-rest-worker-v1";
@@ -27,6 +29,8 @@ public record PipelineReleaseDeployment(
 
     /** Supported Node.js 22 Lambda runtime identifier. */
     public static final String RUNTIME_NODEJS22 = "nodejs22.x";
+    /** Supported Python 3.13 Lambda runtime identifier. */
+    public static final String RUNTIME_PYTHON313 = "python3.13";
 
     /** Trigger for standard Java durable REST worker entries. */
     public static final String TRIGGER_AWS_DURABLE_REST_WORKER = "AWS_DURABLE_REST_WORKER";
@@ -36,6 +40,14 @@ public record PipelineReleaseDeployment(
     public static final String TRIGGER_AWS_DURABLE_POLYGLOT_CONNECTOR_HOST = "AWS_DURABLE_POLYGLOT_CONNECTOR_HOST";
     /** Optional sibling trigger for polyglot hosted read-query entries. */
     public static final String TRIGGER_AWS_DURABLE_POLYGLOT_READ_QUERY_HOST = "AWS_DURABLE_POLYGLOT_READ_QUERY_HOST";
+
+    public static final Set<String> ALLOWED_POLYGLOT_PROFILES = Set.of(
+        PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1,
+        PROFILE_AWS_DURABLE_PYTHON313_POLYGLOT_HOST_V1);
+
+    public static final Set<String> ALLOWED_POLYGLOT_RUNTIMES = Set.of(
+        RUNTIME_NODEJS22,
+        RUNTIME_PYTHON313);
 
     public static final Set<String> ALLOWED_WORKER_PROTOCOLS = Set.of(
         WORKER_PROTOCOL_REST_V1,
@@ -63,6 +75,32 @@ public record PipelineReleaseDeployment(
         return PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1.equals(profile);
     }
 
+    /** Returns {@code true} when {@code profile} identifies the Python 3.13 class-free polyglot profile. */
+    public static boolean isPolyglotPython313Profile(String profile) {
+        return PROFILE_AWS_DURABLE_PYTHON313_POLYGLOT_HOST_V1.equals(profile);
+    }
+
+    /** Returns {@code true} when {@code profile} identifies any supported class-free polyglot host profile. */
+    public static boolean isPolyglotProfile(String profile) {
+        return profile != null && ALLOWED_POLYGLOT_PROFILES.contains(profile);
+    }
+
+    /** Returns {@code true} when {@code runtime} is a supported managed polyglot Lambda runtime identifier. */
+    public static boolean isPolyglotRuntime(String runtime) {
+        return runtime != null && ALLOWED_POLYGLOT_RUNTIMES.contains(runtime);
+    }
+
+    /** Returns the expected Lambda runtime identifier for a recognized polyglot profile, or {@code null} otherwise. */
+    public static String expectedPolyglotRuntime(String profile) {
+        if (PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1.equals(profile)) {
+            return RUNTIME_NODEJS22;
+        }
+        if (PROFILE_AWS_DURABLE_PYTHON313_POLYGLOT_HOST_V1.equals(profile)) {
+            return RUNTIME_PYTHON313;
+        }
+        return null;
+    }
+
     /** Returns {@code true} when {@code protocol} is a recognized worker protocol discriminator. */
     public static boolean isAllowedWorkerProtocol(String protocol) {
         return protocol != null && ALLOWED_WORKER_PROTOCOLS.contains(protocol);
@@ -76,7 +114,7 @@ public record PipelineReleaseDeployment(
         if (workerProtocol != null && !workerProtocol.isBlank()) {
             return workerProtocol;
         }
-        return isPolyglotNodejs22Profile(profile) ? WORKER_PROTOCOL_POLYGLOT_HOST_V1 : WORKER_PROTOCOL_REST_V1;
+        return isPolyglotProfile(profile) ? WORKER_PROTOCOL_POLYGLOT_HOST_V1 : WORKER_PROTOCOL_REST_V1;
     }
 
     /** packagePath is '.' for the artifact root or one exact nested JAR; no archive discovery heuristic. */
