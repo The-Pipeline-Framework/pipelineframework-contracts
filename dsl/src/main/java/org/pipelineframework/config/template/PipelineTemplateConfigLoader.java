@@ -1103,21 +1103,26 @@ public class PipelineTemplateConfigLoader {
             && typeModel.definition(named.name()).orElseThrow() instanceof PipelineTemplateTypeDefinition.RecordType;
     }
 
+    private String effectiveDecisionInputType(PipelineTemplateStep step) {
+        return step.accepts().size() == 1 ? step.accepts().getFirst() : step.inputTypeName();
+    }
+
     private void validateDecisionInputProjections(
         PipelineTemplateTypeModel typeModel,
         PipelineTemplateStep step
     ) {
+        String decisionInputType = effectiveDecisionInputType(step);
         Set<String> exclusions = new LinkedHashSet<>();
         for (String path : step.modelInputExcludes()) {
             if (!exclusions.add(path)) {
                 throw new IllegalStateException("Step '" + step.name()
                     + "' config.modelInputExcludes repeats typed path '" + path + "'.");
             }
-            resolveTypedPath(typeModel, step.inputTypeName(), path,
+            resolveTypedPath(typeModel, decisionInputType, path,
                 "Step '" + step.name() + "' model input exclusion");
         }
         for (Map.Entry<String, String> context : step.callContext().entrySet()) {
-            resolveTypedPath(typeModel, step.inputTypeName(), context.getValue(),
+            resolveTypedPath(typeModel, decisionInputType, context.getValue(),
                 "Step '" + step.name() + "' call context '" + context.getKey() + "'");
         }
     }
@@ -1127,6 +1132,7 @@ public class PipelineTemplateConfigLoader {
         PipelineTemplateStep step,
         org.pipelineframework.config.pipeline.PipelineYamlCallable callable
     ) {
+        String decisionInputType = effectiveDecisionInputType(step);
         PipelineTemplateTypeDefinition.RecordType callableInput = recordType(
             typeModel, callable.input(), "callable '" + callable.alias() + "' input");
         Map<String, PipelineTemplateTypeDefinition.Field> targets = callableInput.fields().stream()
@@ -1139,7 +1145,7 @@ public class PipelineTemplateConfigLoader {
                     + "' is not a top-level field of canonical input '" + callable.input() + "'.");
             }
             PipelineTemplateTypeDefinition.Field source = resolveTypedPath(
-                typeModel, step.inputTypeName(), mapping.getValue(),
+                typeModel, decisionInputType, mapping.getValue(),
                 "Step '" + step.name() + "' callable '" + callable.alias()
                     + "' trusted argument '" + mapping.getKey() + "'");
             if (source.repeated() != target.repeated()

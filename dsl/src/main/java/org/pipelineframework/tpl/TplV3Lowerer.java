@@ -1147,9 +1147,10 @@ public final class TplV3Lowerer {
         }
 
         Optional<UnionAcceptHint> effectiveAcceptHint = resolveEffectiveAcceptHint(acceptHint, incomingState, declaredInType);
-        boolean unwrapUnionAccept = (step.kind() == StepKind.DYNAMIC
-            || step.kind() == StepKind.QUERY
-            || step.kind() == StepKind.COMMAND) && effectiveAcceptHint.isPresent();
+        boolean unwrapUnionAccept = effectiveAcceptHint.isPresent()
+            && (step.kind() == StepKind.DYNAMIC
+                || (!stepsOut.isEmpty()
+                    && (step.kind() == StepKind.QUERY || step.kind() == StepKind.COMMAND)));
         String inputTypeName = unwrapUnionAccept
             ? effectiveAcceptHint.orElseThrow().acceptedVariantType()
             : effectiveAcceptHint.map(UnionAcceptHint::unionTypeName).orElse(declaredInType);

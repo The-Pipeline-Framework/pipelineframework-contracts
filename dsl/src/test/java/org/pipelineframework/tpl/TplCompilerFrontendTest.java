@@ -1899,4 +1899,107 @@ class TplCompilerFrontendTest {
         Files.writeString(conflictIdem, conflictIdemTpl);
         assertThrows(TplDiagnosticException.class, () -> new PipelineYamlConfigLoader().load(conflictIdem));
     }
+
+    @Test
+    void preservesUnionInputAndAcceptsForEntryMatchConnectorSteps(@TempDir Path tempDir) throws Exception {
+        String tpl = """
+            module com.acme.entry
+            app "Entry Match Connector" via local
+
+            connector app-conn = app.connector@1
+            connector llm = llm.query@1
+
+            record ChatIngress
+              requestId: string
+              secretScope: string
+              text: string
+
+            record ActionRequest
+              requestId: string
+
+            record MutationRequest
+              effectKey: string
+
+            record FinalResult
+              message: string
+
+            union EntryAdmission
+              chat: ChatIngress
+              done: FinalResult
+
+            union Decision
+              call: <tpf.llm.AgentCall>
+              complete: FinalResult
+
+            union CommandAdmission
+              action: ActionRequest
+              done: FinalResult
+
+            pipeline of FinalResult: sub
+              match CommandAdmission
+                action of FinalResult:
+                  command ActionRequest using app-conn.action.apply@1 (
+                    id = ActionCommandId,
+                    duplicates = RETURN_RECORDED
+                  ) as "Apply entry action"
+                done: terminal
+
+            pipeline of FinalResult: main
+              match EntryAdmission
+                chat:
+                  query ChatIngress using llm.decide@1 (
+                    config = (
+                      instructions = "Decide.",
+                      modelInputExcludes = [secretScope],
+                      callContext = (req = requestId)
+                    ),
+                    callables = (
+                      mutate = (
+                        using = app-conn,
+                        operation = execute.mutation,
+                        operationVersion = 1,
+                        kind = command,
+                        input = MutationRequest,
+                        trustedArguments = (effectKey = requestId)
+                      )
+                    )
+                  ) as "Decide from entry match"
+                  match Decision
+                    call:
+                      finish <tpf.llm.AgentCall>
+                    complete: terminal
+                done: terminal
+            """;
+        Path file = tempDir.resolve("entry-match.tpl");
+        Files.writeString(file, tpl);
+        var agentCall = new org.pipelineframework.protocol.ProtocolTypeDescriptor(
+            new org.pipelineframework.protocol.ProtocolTypeIdentity(
+                org.pipelineframework.connector.ConnectorProviderId.of("tpf.llm"), "AgentCall"),
+            new org.pipelineframework.config.template.PipelineTemplateTypeDefinition.RecordType(
+                "AgentCall",
+                List.of(
+                    new org.pipelineframework.config.template.PipelineTemplateTypeDefinition.Field(
+                        "binding", new org.pipelineframework.config.template.PipelineTemplateTypeReference.Scalar("string")),
+                    new org.pipelineframework.config.template.PipelineTemplateTypeDefinition.Field(
+                        "operation", new org.pipelineframework.config.template.PipelineTemplateTypeReference.Scalar("string")))));
+        var loaded = new org.pipelineframework.config.template.PipelineTemplateConfigLoader(
+            System::getProperty,
+            System::getenv,
+            msg -> {},
+            new org.pipelineframework.protocol.ProtocolTypeRegistry(
+                List.of(agentCall),
+                new org.pipelineframework.connector.ConnectorProviderManifestCatalog(List.of()))).load(file);
+
+        var mainFirst = loaded.steps().getFirst();
+        assertEquals("Decide from entry match", mainFirst.name());
+        assertEquals("EntryAdmission", mainFirst.inputTypeName());
+        assertEquals(List.of("ChatIngress"), mainFirst.accepts());
+
+        var subDef = loaded.pipelines().get("sub");
+        assertNotNull(subDef);
+        var subFirst = subDef.steps().getFirst();
+        assertEquals("Apply entry action", subFirst.name());
+        assertEquals("CommandAdmission", subFirst.inputTypeName());
+        assertEquals(List.of("ActionRequest"), subFirst.accepts());
+    }
 }
