@@ -5,13 +5,13 @@
     <parent>
         <groupId>org.pipelineframework</groupId>
         <artifactId>pipelineframework-contracts-parent</artifactId>
-        <version>27.1.1-SNAPSHOT</version>
+        <version>27.1.1</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
 
     <groupId>org.pipelineframework</groupId>
     <artifactId>pipelineframework-semantic-model</artifactId>
-    <version>27.1.1-SNAPSHOT</version>
+    <version>27.1.1</version>
     <packaging>jar</packaging>
 
     <name>The Pipeline Framework Semantic Model</name>
